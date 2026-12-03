@@ -111,7 +111,7 @@
         }
       );
 
-      # `nix flake check`: what CI and the flake.lock updates check.
+      # `nix flake check`: what CI checks (nix.yml).
       checks = forAllSystems (
         pkgs:
         let

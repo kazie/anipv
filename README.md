@@ -288,8 +288,8 @@ the Nix store): it uses yours by itself under direnv, and asks you to leave a
   timing or colors can differ) and `git restore assets/img/demo.gif` drops the
   new GIF.
 - CI runs fmt, clippy, tests on stable and MSRV, docs and `cargo-deny`, and
-  checks the Nix flake when it changes. Dependabot keeps crates and actions
-  current; a weekly workflow opens a pull request to update `flake.lock`.
+  checks the Nix flake. Dependabot keeps crates, actions and `flake.lock`
+  current.
 
 [anime-offline-database]: https://github.com/cedya77/anime-offline-database
 [manami-project]: https://github.com/manami-project/anime-offline-database

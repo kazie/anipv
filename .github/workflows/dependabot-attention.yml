@@ -2,8 +2,6 @@ name: Dependabot needs attention
 
 # When a check fails on a Dependabot PR, its auto-merge will never go through, so the PR is assigned to
 # the repo owner: the assignment is the notification that a person is needed.
-# Nix isn't a required check (it only runs when the flake, Cargo.toml or the toolchain change), so a Nix
-# failure doesn't stop the merge; it still means the flake needs a person.
 # Only while the failed commit is still the PR's head: a failure on a commit that has since been replaced
 # (a rebase, a fix pushed by a workflow) needs nobody. The PR is looked up by branch and commit, because a
 # re-run started by workflow_dispatch carries no PR number.

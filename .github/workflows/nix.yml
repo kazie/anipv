@@ -1,13 +1,14 @@
 name: Nix
 
-# Runs `nix flake check` (CI covers the project itself), only when what the
-# shells are made of changes.
+# Runs `nix flake check` (CI covers the project itself), so a flake.lock bump
+# that breaks the shells fails here. It runs on every PR because flake is a
+# required check in the ruleset "master", and a required check that a path
+# filter skips would block the PR forever.
 on:
   push:
     branches: [master]
-    paths: &flake-inputs [flake.nix, flake.lock, rust-toolchain.toml, Cargo.toml, .github/workflows/nix.yml]
+    paths: [flake.nix, flake.lock, rust-toolchain.toml, Cargo.toml, .github/workflows/nix.yml]
   pull_request:
-    paths: *flake-inputs
   workflow_dispatch:
 
 permissions:

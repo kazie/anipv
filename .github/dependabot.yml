@@ -8,6 +8,15 @@ updates:
       cargo-minor-and-patch:
         update-types: [minor, patch]
     open-pull-requests-limit: 10
+  # flake.lock: nixpkgs and rust-overlay in one PR. It merges by itself once CI
+  # and Nix's flake check (nix.yml) pass.
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      flake-inputs:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
