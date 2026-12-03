@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - run: |
           { echo '```'; nix flake update 2>&1; echo '```'; } > "$RUNNER_TEMP/update.md"
       - run: nix flake check --all-systems

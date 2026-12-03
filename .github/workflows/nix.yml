@@ -22,6 +22,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # Evaluates both systems before building anything; builds this one's checks.
       - run: nix flake check --all-systems
