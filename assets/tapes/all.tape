@@ -1,4 +1,4 @@
-# Animated README demo. Record it with `just record` (needs vhs and ttyd), or
+# Animated README demo. Record it with `just record` (needs vhs 2 or later), or
 # run the "README recordings" workflow; both prepare assets/demo-home first.
 # all.txt is the same recording as text, the screen after each step: the GIF
 # is never byte-identical between recordings, so `git diff` on all.txt shows
