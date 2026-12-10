@@ -141,7 +141,7 @@ screenshots:
     cargo build
     cargo run --example screenshots
 
-# Re-record the README GIF and its text, assets/tapes/all.txt (needs vhs and ttyd).
+# Re-record the README GIF and its text, assets/tapes/all.txt (needs vhs 2 or later).
 record: _need-vhs demo-home
     PATH="{{justfile_directory()}}/target/debug:$PATH" vhs assets/tapes/all.tape
     @if git ls-files --error-unmatch assets/tapes/all.txt assets/img/demo.gif >/dev/null 2>&1 && git diff --quiet -- assets/tapes/all.txt; then git restore assets/img/demo.gif; echo "assets/tapes/all.txt is unchanged, so the demo is too (only timing or colors differ): kept the GIF you had"; fi
@@ -153,9 +153,7 @@ demo-home:
 
 _need-vhs:
     #!/bin/sh
-    for tool in vhs ttyd; do
-        command -v "$tool" >/dev/null || { echo "error: just record needs $tool on PATH (see https://github.com/charmbracelet/vhs)" >&2; exit 1; }
-    done
+    command -v vhs >/dev/null || { echo "error: just record needs vhs on PATH (see https://github.com/charmbracelet/vhs)" >&2; exit 1; }
 
 # Compare how revision `old` and the working tree (or `new`) key your library
 # and what history each shows, on copies of your data (`--all` lists every file).

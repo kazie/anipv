@@ -28,7 +28,7 @@ jobs:
       - name: Demo library
         run: just demo-home
       - name: Record
-        uses: charmbracelet/vhs-action@v2
+        uses: charmbracelet/vhs-action@v3
         with:
           path: assets/tapes/all.tape
           install-fonts: true

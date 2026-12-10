@@ -83,10 +83,14 @@
               pkgs.cargo-nextest # what CI runs the tests with
               pkgs.cargo-insta # just update-fixtures
               pkgs.jq # just release
+              # just record. vhs 2 draws the terminal itself (no ttyd or
+              # Chromium), and only vhs sees its ffmpeg. The headless one is a
+              # third of the full one's closure (no SDL or Mesa), at the cost
+              # of building vhs locally: the cache has only the default.
+              (pkgs.vhs.override { ffmpeg = pkgs.ffmpeg-headless; })
               # The tape's `Set Shell "bash"` (just record) takes bash from
               # PATH, and stdenv's (without readline) prints the prompt's
-              # `\[ \]` literally. Here, not only in .#record: under direnv,
-              # `just record` with the system's vhs runs in this shell.
+              # `\[ \]` literally.
               pkgs.bashInteractive
             ];
             # `just msrv` runs this instead of rustup's `cargo +1.100` (with the
@@ -99,15 +103,6 @@
         in
         {
           inherit default;
-
-          # `nix develop .#record --command just record`: vhs brings Chromium,
-          # so it has a shell of its own.
-          record = default.overrideAttrs (old: {
-            nativeBuildInputs = old.nativeBuildInputs ++ [
-              pkgs.vhs
-              pkgs.ttyd
-            ];
-          });
         }
       );
 
@@ -129,6 +124,7 @@
             cargo insta --version
             just --version
             jq --version
+            vhs --version
             ${self.packages.${system}.msrv}/bin/cargo --version | grep -E '^cargo ${lib.escapeRegex rustVersion}[. ]'
             touch $out
           '';

@@ -251,7 +251,7 @@ just check            # fmt, clippy, tests, docs and cargo-deny (needs cargo-den
 just ci               # check, then the MSRV build (Rust 1.100): the local version of CI
 just demo             # try the TUI against a throwaway demo library
 just screenshots      # regenerate the SVGs in this README
-just record           # re-record the demo GIF and assets/tapes/all.txt (needs vhs and ttyd)
+just record           # re-record the demo GIF and assets/tapes/all.txt (needs vhs 2 or later)
 just update-fixtures  # update golden files after an intentional change, then review
 just rekey-check v0.2.2 # how a keying change moves your library's files and history (on copies)
 just clean            # remove build artifacts
@@ -263,8 +263,7 @@ just release 0.2.0    # bump, date the CHANGELOG, commit and tag (then push; CI 
 With Nix (flakes), `nix develop` (or `direnv allow` once with
 [nix-direnv](https://github.com/nix-community/nix-direnv)) gives a shell with the
 toolchain from `rust-toolchain.toml` and the tools the `justfile` uses; `just msrv`
-fetches the MSRV toolchain the first time. `nix develop .#record` adds vhs and
-ttyd for `just record`. mpv and ffmpeg come from your system, and so does the
+fetches the MSRV toolchain the first time. mpv and ffmpeg come from your system, and so does the
 toolchain `just install` builds with (a binary built with Nix's would depend on
 the Nix store): it uses yours by itself under direnv, and asks you to leave a
 `nix develop` shell first.
