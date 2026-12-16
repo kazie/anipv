@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Also update indirect (transitive) dependencies, not only those the manifest names: the whole lockfile
+    # stays current, security fixes included.
+    allow:
+      - dependency-type: all
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
