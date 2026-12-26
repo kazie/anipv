@@ -14,7 +14,7 @@ use crate::index::classify::{Classified, FileClass, classify_rows};
 use crate::index::db::{AnilistCheck, MatchAttempt, OFFLINE_DB_VERSION, ScanStats, ScanTry, SeriesMeta};
 use crate::index::scan::scan_root;
 use crate::library::{Library, Series};
-use crate::model::{EpNo, ItemKey, SeriesStatus, WatchState};
+use crate::model::{EpNo, ItemKey, ItemKind, SeriesStatus, WatchState};
 use crate::mpv::{Outcome, PlayFile, outcome};
 
 /// Start of the message for a failed event log write.
@@ -431,9 +431,9 @@ impl Ctx {
     /// Set a series' status. Returns the recorded event.
     ///
     /// A status other than completed chosen for a series that is already
-    /// finished and fully watched (in `lib`, which is what the user is
-    /// looking at, so actions need not read anything again) is kept: it is
-    /// not auto-completed (see [`Ctx::auto_complete`]) until the status
+    /// finished and all watched (see [`Series::is_all_watched`]; in `lib`,
+    /// which is what the user is looking at, so actions need not read
+    /// anything again) is kept: it is not auto-completed (see [`Ctx::auto_complete`]) until the status
     /// changes again, so the series can be followed for a rewatch.
     pub fn set_status(
         &self,
@@ -442,7 +442,7 @@ impl Ctx {
         status: SeriesStatus,
         note: Option<String>,
     ) -> Result<Recorded> {
-        let keep = status != SeriesStatus::Completed && lib.get(series).is_some_and(Series::is_done);
+        let keep = status != SeriesStatus::Completed && lib.get(series).is_some_and(Series::is_all_watched);
         let mut bodies = Vec::new();
         // An entry only on AniList is recorded with its link, so it becomes
         // a series of that anime.
@@ -484,17 +484,25 @@ impl Ctx {
                     if status[i] == SeriesStatus::Following && s.may_auto_complete() {
                         (status[i], by[i]) = (SeriesStatus::Completed, SetBy::Anipv);
                         done.completed.push(s.title.clone());
-                        let note = format!("all {n} episodes watched", n = s.whole_watched_count());
+                        let what = s.counted_kind().as_str();
+                        let note = match s.whole_watched_count() {
+                            1 => format!("{what} watched"),
+                            n => format!("all {n} {what}s watched"),
+                        };
                         bodies.push(status_event(s, SeriesStatus::Completed, note));
                         changed = true;
                     }
                 }
                 for f in &lib.franchises {
                     // A stop is behind you once its series is completed, or
-                    // (a part of one you follow) every item in it is watched.
+                    // (a part of one you follow) every item in it is watched,
+                    // or only its specials and movies are left: those keep
+                    // it followed, not the next entry waiting.
                     let behind = |stop: &crate::franchise::Stop| match status[stop.series] {
                         SeriesStatus::Completed => true,
-                        SeriesStatus::Following => !stop.items.is_empty() && stop.watched,
+                        SeriesStatus::Following => {
+                            (!stop.items.is_empty() && stop.watched) || lib.entry(stop.series).only_specials_left()
+                        }
                         _ => false,
                     };
                     let Some(last) = f.stops.iter().rposition(behind) else { continue };
@@ -654,13 +662,17 @@ fn remote_link(s: &Series) -> EventBody {
 
 /// A status change of `s` anipv makes on its own (`auto`), saying why.
 fn status_event(s: &Series, status: SeriesStatus, note: String) -> EventBody {
-    EventBody::SeriesStatus { series: s.key.clone(), status, note: Some(note), auto: true, keep: false, via: None }
+    EventBody::status_auto(s.key.clone(), status, Some(note))
 }
 
 /// Everything that counts toward a series' total: its items that do, and
 /// episodes up to the total when it is known.
 fn whole_series_items(s: &Series) -> Vec<ItemKey> {
-    let mut items: Vec<ItemKey> = s.items.iter().filter(|i| i.counts_toward_total()).map(|i| i.key.clone()).collect();
+    let mut items: Vec<ItemKey> = s.counted_items().map(|i| i.key.clone()).collect();
+    // Movies and specials have no numbers to fill in.
+    if s.counted_kind() != ItemKind::Episode {
+        return items;
+    }
     // Numbered from 1 up to the total: the episodes not on disk too. A season
     // numbered on from the last (13–24 of a 12-episode season) has no 1–12.
     let total = s.total().unwrap_or(0);
@@ -1258,6 +1270,130 @@ mod tests {
         assert_eq!(summary(&lib), summary(&fresh));
         let (_, done) = ctx.library_completed(&mut index, &mut log).unwrap();
         assert!(done.is_empty(), "once");
+    }
+
+    /// Add video files to the demo's first root (Downloads) and scan them.
+    fn add_downloads(ctx: &mut Ctx, names: &[&str]) {
+        for name in names {
+            std::fs::write(ctx.cfg.roots[0].path.join(name), "").unwrap();
+        }
+        ctx.scan(None, &|_, _| {}).unwrap();
+    }
+
+    /// The items up next in series `key`, as they are described.
+    fn up_next_items(ctx: &Ctx, key: &str) -> Vec<String> {
+        ctx.library().unwrap().get(key).unwrap().new_episodes().iter().map(|i| i.key.describe()).collect()
+    }
+
+    /// OVAs are up next after the episodes (extras never), and the series
+    /// isn't completed before they are watched, or gone.
+    #[test]
+    fn specials_are_up_next_after_the_episodes() {
+        let (_dir, mut ctx) = crate::demo::ctx();
+        add_downloads(
+            &mut ctx,
+            &["[G] Yuru Camp - OVA 1.mkv", "[G] Yuru Camp - OVA 2.mkv", "[G] Yuru Camp - NCOP.mkv"],
+        );
+        let lib = ctx.library().unwrap();
+        ctx.set_status(&lib, "yuru camp", SeriesStatus::Following, None).unwrap();
+        ctx.mark(lib.get("yuru camp").unwrap(), &parse_episode_list("1-11").unwrap(), true).unwrap();
+        assert_eq!(up_next_items(&ctx, "yuru camp"), ["12", "ova 01", "ova 02"]);
+
+        let mark = |n: usize| {
+            let lib = ctx.library().unwrap();
+            let s = lib.get("yuru camp").unwrap();
+            let next: Vec<ItemKey> = s.new_episodes().iter().take(n).map(|i| i.key.clone()).collect();
+            ctx.mark(s, &next, true).unwrap();
+            ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.completed
+        };
+        assert!(mark(1).is_empty(), "the OVAs are left");
+        assert_eq!(up_next_items(&ctx, "yuru camp"), ["ova 01", "ova 02"]);
+        assert!(mark(1).is_empty(), "one OVA is left");
+        assert_eq!(mark(1), ["Yuru Camp"]);
+    }
+
+    /// An entry with only OVAs left doesn't hold up the next one.
+    #[test]
+    fn specials_left_do_not_hold_up_the_franchise() {
+        let (_dir, mut ctx) = crate::demo::ctx();
+        add_downloads(&mut ctx, &["[G] Nisemonogatari - OVA 1.mkv"]);
+        let lib = ctx.library().unwrap();
+        ctx.mark(lib.get("nisemonogatari").unwrap(), &parse_episode_list("1-11").unwrap(), true).unwrap();
+        let (_, done) = ctx.auto_complete(&ctx.library().unwrap()).unwrap();
+        assert!(done.completed.is_empty(), "{done:?}");
+        assert_eq!(done.followed, vec![("Nekomonogatari".to_string(), "Nisemonogatari".to_string())]);
+        assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.is_empty(), "settled");
+    }
+
+    /// Link `key` to an entry of `format` that finished airing.
+    fn link_finished(ctx: &Ctx, key: &str, format: &str, episodes: u32) {
+        let meta = SeriesMeta {
+            series: key.into(),
+            anilist: Some(7),
+            episodes: Some(episodes),
+            status: Some("FINISHED".into()),
+            format: Some(format.into()),
+            ..SeriesMeta::default()
+        };
+        ctx.db.put_metas(&[meta]).unwrap();
+    }
+
+    /// What a total counts follows the linked entry: the OVAs of an OVA, all
+    /// films under one name, but a show's episodes even with only its film
+    /// on disk.
+    #[test]
+    fn totals_count_what_the_entry_is() {
+        let (_dir, mut ctx) = crate::demo::ctx();
+        let files = ["[G] Kumo OVA - 01.mkv", "[G] Kumo OVA - 02.mkv", "[G] Hana Movie 1.mkv", "[G] Hana Movie 2.mkv"];
+        add_downloads(&mut ctx, &files);
+        add_downloads(&mut ctx, &["[G] Mizu Movie 2.mkv"]);
+        for (key, format, episodes) in [("kumo", "OVA", 2), ("hana", "MOVIE", 1), ("mizu", "TV", 12)] {
+            link_finished(&ctx, key, format, episodes);
+            ctx.set_status(&ctx.library().unwrap(), key, SeriesStatus::Following, None).unwrap();
+        }
+        let watch_next = |key: &str| {
+            let lib = ctx.library().unwrap();
+            let s = lib.get(key).unwrap();
+            ctx.mark(s, &[s.next_up().unwrap().key.clone()], true).unwrap();
+            let lib = ctx.library().unwrap();
+            let progress = lib.get(key).unwrap().progress();
+            (progress, ctx.auto_complete(&lib).unwrap().1.completed.len())
+        };
+        for key in ["kumo", "hana"] {
+            assert_eq!(watch_next(key), ("1/2".into(), 0), "{key}");
+            assert_eq!(watch_next(key), ("2/2".into(), 1), "{key}");
+        }
+        assert_eq!(watch_next("mizu"), ("0/12".into(), 0));
+        assert_eq!(catch_up(&ctx.library().unwrap(), "mizu").unwrap().episodes, 12);
+    }
+
+    /// A followed movie is up next, and watching it completes it.
+    #[test]
+    fn movies_are_up_next_and_complete() {
+        let (_dir, ctx) = crate::demo::ctx();
+        let key = "laid back camp the movie 2022";
+        let lib = ctx.library().unwrap();
+        link_finished(&ctx, key, "MOVIE", 1);
+        ctx.set_status(&lib, key, SeriesStatus::Following, None).unwrap();
+        let lib = ctx.library().unwrap();
+        let s = lib.get(key).unwrap();
+        let next = s.next_up().unwrap().key.clone();
+        assert_eq!((next.kind, s.progress().as_str()), (ItemKind::Movie, "0/1"));
+        assert_eq!(queue_new(s, 1, |_| false).len(), 1);
+        // An episode 1 marked by an older version doesn't stand for it.
+        ctx.mark(s, &[ItemKey::episode(EpNo::new(1))], true).unwrap();
+        let lib = ctx.library().unwrap();
+        let s = lib.get(key).unwrap();
+        assert_eq!(s.progress(), "0/1");
+        // Catching up marks the movie itself, not an episode 1.
+        let marks = catch_up(&lib, key).unwrap().events;
+        assert!(matches!(&marks[0], EventBody::Watched { item, .. } if *item == next), "{marks:?}");
+
+        ctx.mark(s, &[next], true).unwrap();
+        let lib = ctx.library().unwrap();
+        assert_eq!(lib.get(key).unwrap().progress(), "1/1");
+        assert_eq!(ctx.auto_complete(&lib).unwrap().1.completed.len(), 1);
+        assert_eq!(ctx.library().unwrap().get(key).unwrap().note.as_deref(), Some("movie watched"));
     }
 
     /// The note counts episodes the way completing does: a watched `12.5`

@@ -79,6 +79,11 @@ impl Item {
         self.files.iter().any(|f| f.present)
     }
 
+    /// On disk and not watched yet.
+    pub fn unwatched_on_disk(&self) -> bool {
+        self.present() && !self.state.is_watched()
+    }
+
     /// A file name for this item (the one to play, else any known), recorded in
     /// events as evidence of what was watched.
     pub fn file_name(&self) -> Option<String> {
@@ -216,7 +221,7 @@ impl Series {
 
     /// Unwatched episodes on disk after the furthest watched one, then
     /// unwatched episodes without a number (offered once the numbered run is
-    /// done).
+    /// done), then unwatched specials (OVAs) and movies.
     pub fn new_episodes(&self) -> Vec<&Item> {
         self.new_iter().collect()
     }
@@ -228,13 +233,65 @@ impl Series {
 
     fn new_iter(&self) -> impl Iterator<Item = &Item> {
         let after = self.max_watched();
-        self.episodes().filter(|i| i.present() && !i.state.is_watched()).filter(move |i| match (after, i.key.ep) {
-            (Some(a), Some(e)) => e > a,
-            (_, None) | (None, _) => true,
-        })
+        self.episodes()
+            .filter(|i| i.unwatched_on_disk())
+            .filter(move |i| match (after, i.key.ep) {
+                (Some(a), Some(e)) => e > a,
+                (_, None) | (None, _) => true,
+            })
+            .chain(self.unwatched_specials())
     }
 
-    /// The next episode to watch, if one is on disk.
+    /// Unwatched specials (OVAs) on disk, then movies: watched after the
+    /// episodes. Extras (openings, previews) are never offered.
+    fn unwatched_specials(&self) -> impl Iterator<Item = &Item> {
+        let of = |kind| self.items.iter().filter(move |i| i.key.kind == kind && i.unwatched_on_disk());
+        of(ItemKind::Special).chain(of(ItemKind::Movie))
+    }
+
+    /// Every episode is watched (see [`Series::is_done`]), but not every
+    /// special and movie on disk.
+    pub fn only_specials_left(&self) -> bool {
+        self.is_done() && !self.is_all_watched()
+    }
+
+    /// Done (see [`Series::is_done`]), with no special or movie on disk left
+    /// to watch either.
+    pub fn is_all_watched(&self) -> bool {
+        self.is_done() && self.unwatched_specials().next().is_none()
+    }
+
+    /// What its total counts: episodes, or the movies or specials of an entry
+    /// that is a movie or OVA. The linked entry's format says which to look
+    /// for first (OVAs are often numbered like episodes); the first kind with
+    /// files is it, else the first in the history.
+    pub fn counted_kind(&self) -> ItemKind {
+        use ItemKind::{Episode, Movie, Special};
+        let order = match self.meta.as_ref().and_then(|m| m.format.as_deref()) {
+            // A film kept with a show doesn't stand for its episodes.
+            Some("TV" | "TV_SHORT") => return Episode,
+            Some("MOVIE") => [Movie, Episode, Special],
+            Some("OVA" | "SPECIAL") => [Episode, Special, Movie],
+            _ => [Episode, Movie, Special],
+        };
+        let has = |kind: ItemKind, files: bool| {
+            self.items.iter().any(|i| i.key.kind == kind && (!files || !i.files.is_empty()))
+        };
+        order
+            .into_iter()
+            .find(|&k| has(k, true))
+            .or_else(|| order.into_iter().find(|&k| has(k, false)))
+            .unwrap_or(Episode)
+    }
+
+    /// The items its total counts (see [`Series::counted_kind`]); of the
+    /// episodes, those [`Item::counts_toward_total`] says.
+    pub fn counted_items(&self) -> impl Iterator<Item = &Item> {
+        let kind = self.counted_kind();
+        self.items.iter().filter(move |i| i.key.kind == kind && (kind != ItemKind::Episode || i.counts_toward_total()))
+    }
+
+    /// The next episode (or special, or movie) to watch, if one is on disk.
     pub fn next_up(&self) -> Option<&Item> {
         self.new_iter().next()
     }
@@ -251,12 +308,8 @@ impl Series {
 
     /// Unwatched episodes on disk numbered past `ep`, in order, each once.
     pub fn unwatched_on_disk_after(&self, ep: EpNo) -> Vec<EpNo> {
-        let mut eps: Vec<EpNo> = self
-            .episodes()
-            .filter(|i| i.present() && !i.state.is_watched())
-            .filter_map(|i| i.key.ep)
-            .filter(|e| *e > ep)
-            .collect();
+        let mut eps: Vec<EpNo> =
+            self.episodes().filter(|i| i.unwatched_on_disk()).filter_map(|i| i.key.ep).filter(|e| *e > ep).collect();
         eps.sort_unstable();
         eps.dedup();
         eps
@@ -302,6 +355,8 @@ impl Series {
     /// show the offline database's count lags behind, so a known count is
     /// raised to the episodes aired so far (everything before the next one).
     /// A [split](Series::split) series counts through the part airing now.
+    /// Several movies (or specials) under one name are all counted, though the
+    /// linked entry is one of them.
     pub fn total(&self) -> Option<u32> {
         self.episodes_override.or_else(|| {
             let (m, _) = self.airing_meta()?;
@@ -312,7 +367,12 @@ impl Series {
                 .as_ref()
                 .map_or(Some(0), |sp| sp.parts[..sp.current].iter().map(|p| p.meta.episodes).sum::<Option<u32>>())?;
             let aired = m.next_ep.map(|next| next.saturating_sub(1));
-            m.episodes.map(|count| before + aired.map_or(count, |aired| count.max(aired)))
+            let count = m.episodes?;
+            if self.counted_kind() != ItemKind::Episode {
+                let known = self.counted_items().filter(|i| i.present() || i.state.is_watched()).count();
+                return Some(count.max(u32::try_from(known).unwrap_or(u32::MAX)));
+            }
+            Some(before + aired.map_or(count, |aired| count.max(aired)))
         })
     }
 
@@ -367,11 +427,11 @@ impl Series {
         finished && self.total().is_some_and(|t| t > 0 && self.whole_watched_count() >= t as usize)
     }
 
-    /// Number of watched episodes that count toward the total (see
-    /// [`Item::counts_toward_total`]): what [`Self::progress`] shows and
+    /// Number of watched items that count toward the total (see
+    /// [`Series::counted_items`]): what [`Self::progress`] shows and
     /// [`Self::is_done`] compares with the total.
     pub fn whole_watched_count(&self) -> usize {
-        self.items.iter().filter(|i| i.counts_toward_total() && i.state.is_watched()).count()
+        self.counted_items().filter(|i| i.state.is_watched()).count()
     }
 
     /// Its (automatic) link came from a title search on `AniList`, which the
@@ -392,16 +452,17 @@ impl Series {
         self.present() || self.status.is_tracked()
     }
 
-    /// Done, and not auto-completed before (so a user who set it back to
-    /// following isn't overridden), nor given its status by the user while it
-    /// was already done (until they change it again). A followed series like
-    /// that is completed by [`crate::app::Ctx::auto_complete`].
+    /// All watched (see [`Series::is_all_watched`]), and not auto-completed
+    /// before (so a user who set it back to following isn't overridden), nor
+    /// given its status by the user while it was already all watched (until
+    /// they change it again). A followed series like that is completed by
+    /// [`crate::app::Ctx::auto_complete`].
     pub fn may_auto_complete(&self) -> bool {
-        !self.auto_completed && !self.kept && self.is_done()
+        !self.auto_completed && !self.kept && self.is_all_watched()
     }
 
-    /// `watched/total`, with `?` for an unknown total. Counts only episodes
-    /// that count toward the total, so a finished 12-episode show reads `12/12`
+    /// `watched/total`, with `?` for an unknown total. Counts only
+    /// [`Series::counted_items`], so a finished 12-episode show reads `12/12`
     /// even with an episode `00` and a `12.5` recap watched.
     pub fn progress(&self) -> String {
         format!("{watched}/{total}", watched = self.whole_watched_count(), total = self.total_text())
@@ -3195,14 +3256,7 @@ mod tests {
         let unwatched = EventBody::Unwatched { series: "kusuriya no hitorigoto".into(), item: ep(36), file: None };
         let follow = EventBody::status(s2_key, SeriesStatus::Following, None);
         // anipv completed the season on its own, later: not the series.
-        let auto_done = EventBody::SeriesStatus {
-            series: s2_key.into(),
-            status: SeriesStatus::Completed,
-            note: None,
-            auto: true,
-            keep: false,
-            via: None,
-        };
+        let auto_done = EventBody::status_auto(s2_key, SeriesStatus::Completed, None);
         // History from before the season's files were told apart: recorded
         // under the series' key, with the season's file and number.
         let old = EventBody::Watched {

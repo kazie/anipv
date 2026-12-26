@@ -17,7 +17,8 @@ You keep anime in a downloads folder and an archive. You play episodes with
 history. anipv replaces that:
 
 - **Up next**: every series you follow, with the next unwatched episode on disk,
-  how many new ones arrived, and when the next one airs.
+  how many new ones arrived, and when the next one airs. Movies and OVAs too,
+  after the episodes.
 - **Inbox**: new shows that appear in your download folder, newest first, with a
   new season of something you watch at the top. Follow (`f`), skip (`s`) or
   leave it for later (`z`).

@@ -13,6 +13,24 @@ change too: it may be migrated or compacted (see
 
 ## [Unreleased]
 
+### Changed
+
+- A followed series with unwatched OVAs or movies on disk stays in Up next
+  when its episodes are done, and is completed once those are watched too (or
+  gone). The next entry of its franchise is followed right away, as before.
+
+### Fixed
+
+- Movies and OVAs are up next: a followed movie showed `—` and couldn't be
+  queued or played from there, nor with `anipv play`. OVAs come after the
+  episodes; openings, previews and other extras stay out.
+- Watching a movie or an OVA that is an entry of its own counts toward its
+  total (`1/1`), so it is completed. `anipv catch-up` and `anipv mark <movie> 1`
+  mark the movie itself instead of an episode 1.
+- A status you set is no longer replaced by an automatic one that another
+  device recorded before it had synced yours: a show you skipped on one
+  machine stays skipped when the other finishes the season before it.
+
 ## [0.3.1] - 2026-11-18
 
 ### Fixed
