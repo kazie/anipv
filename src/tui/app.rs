@@ -179,6 +179,13 @@ pub enum Popup {
         /// The names merged into it.
         names: Vec<String>,
     },
+    /// Rewatch a series, or end its rewatch (`A`)?
+    Rewatch {
+        /// Series key.
+        series: String,
+        /// End it, not start it.
+        end: bool,
+    },
     /// Catch up to a series (see [`crate::app::catch_up`])?
     CatchUp {
         /// Series key.
@@ -1156,7 +1163,7 @@ impl App {
     fn reset_item(&mut self, series: &str, it: &Item) {
         let Some(s) = self.lib.get(series) else { return };
         let label = it.key.describe();
-        if matches!(it.state, crate::model::WatchState::Unwatched) {
+        if matches!(it.current(), crate::model::WatchState::Unwatched) {
             return self.say(format!("{label} isn't started"));
         }
         // The first press asks (the row says so too), the second resets.
@@ -1167,11 +1174,7 @@ impl App {
         }
         self.pending_reset = None;
         let res = self.ctx.mark(s, std::slice::from_ref(&it.key), false);
-        let ok = res.is_ok();
-        self.after_write(res);
-        if ok {
-            self.say(format!("{label} reset to unwatched"));
-        }
+        self.after_write_say(res, format!("{label} reset to unwatched"));
     }
 
     /// Record that episode `it` of `series` is the first of its linked
@@ -1374,6 +1377,7 @@ impl App {
                 Popup::Status { series, .. }
                 | Popup::Input { series, .. }
                 | Popup::CatchUp { series, .. }
+                | Popup::Rewatch { series, .. }
                 | Popup::Unmerge { series, .. },
             ) => {
                 resolve(series);
@@ -1535,6 +1539,15 @@ impl App {
         self.reload();
     }
 
+    /// [`App::after_write`], then `said` unless writing failed.
+    fn after_write_say(&mut self, res: Result<Recorded>, said: String) {
+        let ok = res.is_ok();
+        self.after_write(res);
+        if ok {
+            self.say(said);
+        }
+    }
+
     fn record(&mut self, bodies: impl IntoIterator<Item = EventBody>) {
         let res = self.ctx.record(bodies);
         self.after_write(res);
@@ -1544,7 +1557,7 @@ impl App {
     fn toggle_watched(&mut self, series: &str, items: &[Item]) {
         let (Some(first), Some(s)) = (items.first(), self.lib.get(series)) else { return };
         let keys: Vec<ItemKey> = items.iter().map(|i| i.key.clone()).collect();
-        let res = self.ctx.mark(s, &keys, !first.state.is_watched());
+        let res = self.ctx.mark(s, &keys, !first.current().is_watched());
         self.after_write(res);
     }
 
@@ -2147,6 +2160,7 @@ impl App {
                 }
             }
             KeyCode::Char('a') => _ = self.queue_next_of(&sel, true),
+            KeyCode::Char('A') => self.ask_rewatch(sel),
             KeyCode::Char('w') => {
                 let next = self.lib.get(&sel).and_then(|s| s.next_up().cloned());
                 if let Some(item) = next {
@@ -2188,9 +2202,21 @@ impl App {
         }
     }
 
+    /// `A`: ask whether to rewatch `series`, or end its rewatch; a message
+    /// when it can't be rewatched.
+    fn ask_rewatch(&mut self, series: String) {
+        let Some(s) = self.lib.get(&series) else { return };
+        let end = s.rewatch.is_some();
+        match s.rewatch_refusal().filter(|_| !end) {
+            Some(why) => self.say(why),
+            None => self.popup = Some(Popup::Rewatch { series, end }),
+        }
+    }
+
     /// Keys that act on a series from Series or Detail.
     fn series_actions(&mut self, key: KeyEvent, series: String) {
         match key.code {
+            KeyCode::Char('A') => self.ask_rewatch(series),
             KeyCode::Char('m') => self.popup = Some(Popup::Merge(MergePicker::new(self, &series))),
             KeyCode::Char('R') => {
                 let text = self.lib.get(&series).map_or_default(|s| s.title.clone());
@@ -2353,11 +2379,7 @@ impl App {
         let state = if watched { "watched" } else { "unwatched" };
         let said = format!("marked {n} episode(s) in {name} {state}", n = bodies.len(), name = dir.name());
         let res = self.ctx.record(bodies);
-        let ok = res.is_ok();
-        self.after_write(res);
-        if ok {
-            self.say(said);
-        }
+        self.after_write_say(res, said);
     }
 
     fn on_queue_key(&mut self, key: KeyEvent) {
@@ -2505,6 +2527,20 @@ impl App {
                     self.after_write(res);
                 }
             }
+            Popup::Rewatch { series, end } => {
+                let lib = Arc::clone(&self.lib);
+                // Still what was asked: a reload may have ended it.
+                let asked = lib.get(&series).filter(|s| s.rewatch.is_some() == end);
+                if let Some(s) = asked.filter(|_| is_yes(key.code)) {
+                    let title = &s.title;
+                    let (res, said) = match (end, s.rewatch_seen()) {
+                        (false, _) => (self.ctx.start_rewatch(s), format!("↻ rewatching {title}: it is in Up next")),
+                        (true, true) => (self.ctx.end_rewatch(s), format!("✓ rewatched {title}")),
+                        (true, false) => (self.ctx.end_rewatch(s), format!("stopped rewatching {title}")),
+                    };
+                    self.after_write_say(res, said);
+                }
+            }
             Popup::CatchUp { series, .. } => {
                 if is_yes(key.code) {
                     let mut entries = String::new();
@@ -2512,11 +2548,7 @@ impl App {
                         entries = plan.entries.join(", ");
                         self.ctx.catch_up(plan)
                     });
-                    let ok = res.is_ok();
-                    self.after_write(res);
-                    if ok {
-                        self.say(format!("✓ caught up: {entries}"));
-                    }
+                    self.after_write_say(res, format!("✓ caught up: {entries}"));
                 }
             }
             Popup::Status { series, mut idx } => {

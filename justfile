@@ -142,9 +142,25 @@ screenshots:
     cargo run --example screenshots
 
 # Re-record the README GIF and its text, assets/tapes/all.txt (needs vhs 2 or later).
-record: _need-vhs demo-home
+record: _need-vhs demo-home && _keep-recording
     PATH="{{justfile_directory()}}/target/debug:$PATH" vhs assets/tapes/all.tape
-    @if git ls-files --error-unmatch assets/tapes/all.txt assets/img/demo.gif >/dev/null 2>&1 && git diff --quiet -- assets/tapes/all.txt; then git restore assets/img/demo.gif; echo "assets/tapes/all.txt is unchanged, so the demo is too (only timing or colors differ): kept the GIF you had"; fi
+
+# Put the committed recording back when the new one shows the same demo. The
+# player runs in real time, so its clock and progress bar differ every time.
+_keep-recording:
+    #!/bin/sh
+    set -eu
+    txt=assets/tapes/all.txt gif=assets/img/demo.gif
+    git ls-files --error-unmatch "$txt" "$gif" >/dev/null 2>&1 || exit 0
+    mask() {
+        sed -E -e 's/^(█|▉|▊|▋|▌|▍|▎|▏)* +▶/▶/' \
+            -e 's|[0-9]+:[0-9]{2} / 24:00|-:-- / 24:00|' \
+            -e 's/stopped at [0-9]+:[0-9]{2}/stopped at -:--/'
+    }
+    if [ "$(git show ":$txt" | mask)" = "$(mask <"$txt")" ]; then
+        git restore "$txt" "$gif"
+        echo "the demo didn't change (only the player's clock, timing or colors can differ): kept the recording you had"
+    fi
 
 # Fresh demo library in assets/demo-home, as the recordings expect.
 demo-home:

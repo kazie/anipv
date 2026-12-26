@@ -60,8 +60,10 @@ pub struct Item {
     pub key: ItemKey,
     /// Files providing it (several copies/versions possible).
     pub files: Vec<Arc<FileRef>>,
-    /// Watch state.
+    /// Watch state: watched once it was ever seen, in the rewatch in progress too.
     pub state: WatchState,
+    /// Watch state in the rewatch of its series, while there is one.
+    pub again: Option<WatchState>,
 }
 
 impl Item {
@@ -77,6 +79,22 @@ impl Item {
     /// True if any file is on disk.
     pub fn present(&self) -> bool {
         self.files.iter().any(|f| f.present)
+    }
+
+    /// Watch state as playing and marking go by: the rewatch's while there
+    /// is one, else its own.
+    pub fn current(&self) -> WatchState {
+        self.again.unwrap_or(self.state)
+    }
+
+    /// Its marker (see [`WatchState::glyph`]): `↻` once seen in the rewatch,
+    /// `✓` while only seen before it.
+    pub fn glyph(&self) -> &'static str {
+        match self.again {
+            Some(WatchState::Watched { .. }) => "↻",
+            Some(again @ WatchState::Started { .. }) => again.glyph(),
+            _ => self.state.glyph(),
+        }
     }
 
     /// On disk and not watched yet.
@@ -144,6 +162,10 @@ pub struct Series {
     pub status_via: Option<crate::events::StatusVia>,
     /// The user's latest status was chosen once the series was finished.
     pub kept: bool,
+    /// When the rewatch in progress started (see [`crate::events::Rewatch`]).
+    pub rewatch: Option<i64>,
+    /// Rewatches seen to the end.
+    pub rewatched: u32,
     /// `AniList` ids of this anime's prequels (`None` until fetched).
     pub prequels: Option<Vec<u64>>,
     /// `AniList` ids of this anime's sequels (`None` until fetched).
@@ -194,6 +216,8 @@ impl Series {
             status_by: SetBy::default(),
             status_via: None,
             kept: false,
+            rewatch: None,
+            rewatched: 0,
             prequels: None,
             sequels: None,
             folder: None,
@@ -214,14 +238,11 @@ impl Series {
         self.items.iter().filter(|i| i.key.kind == ItemKind::Episode)
     }
 
-    /// Highest watched episode number.
-    pub fn max_watched(&self) -> Option<EpNo> {
-        self.episodes().filter(|i| i.state.is_watched()).filter_map(|i| i.key.ep).max()
-    }
-
     /// Unwatched episodes on disk after the furthest watched one, then
     /// unwatched episodes without a number (offered once the numbered run is
-    /// done), then unwatched specials (OVAs) and movies.
+    /// done), then unwatched specials (OVAs) and movies. During a rewatch:
+    /// those not seen again yet, skipped episodes after the rest (it takes
+    /// all of them to finish).
     pub fn new_episodes(&self) -> Vec<&Item> {
         self.new_iter().collect()
     }
@@ -232,20 +253,23 @@ impl Series {
     }
 
     fn new_iter(&self) -> impl Iterator<Item = &Item> {
-        let after = self.max_watched();
+        let after = self.episodes().filter(|i| i.current().is_watched()).filter_map(|i| i.key.ep).max();
+        let ahead = move |i: &&Item| match (after, i.key.ep) {
+            (Some(a), Some(e)) => e > a,
+            (_, None) | (None, _) => true,
+        };
+        let rewatching = self.rewatch.is_some();
         self.episodes()
-            .filter(|i| i.unwatched_on_disk())
-            .filter(move |i| match (after, i.key.ep) {
-                (Some(a), Some(e)) => e > a,
-                (_, None) | (None, _) => true,
-            })
-            .chain(self.unwatched_specials())
+            .filter(ahead)
+            .chain(self.episodes().filter(move |i| rewatching && !ahead(i)))
+            .chain(self.specials())
+            .filter(|i| i.present() && !i.current().is_watched())
     }
 
-    /// Unwatched specials (OVAs) on disk, then movies: watched after the
-    /// episodes. Extras (openings, previews) are never offered.
-    fn unwatched_specials(&self) -> impl Iterator<Item = &Item> {
-        let of = |kind| self.items.iter().filter(move |i| i.key.kind == kind && i.unwatched_on_disk());
+    /// Specials (OVAs), then movies: watched after the episodes. Extras
+    /// (openings, previews) are never offered.
+    fn specials(&self) -> impl Iterator<Item = &Item> {
+        let of = |kind| self.items.iter().filter(move |i| i.key.kind == kind);
         of(ItemKind::Special).chain(of(ItemKind::Movie))
     }
 
@@ -258,7 +282,55 @@ impl Series {
     /// Done (see [`Series::is_done`]), with no special or movie on disk left
     /// to watch either.
     pub fn is_all_watched(&self) -> bool {
-        self.is_done() && self.unwatched_specials().next().is_none()
+        self.is_done() && !self.specials().any(Item::unwatched_on_disk)
+    }
+
+    /// How many of the items its total counts were seen in the rewatch.
+    fn rewatch_count(&self) -> usize {
+        self.counted_items().filter(|i| i.again.is_some_and(|a| a.is_watched())).count()
+    }
+
+    /// `↻ 5/26`: how far the rewatch in progress is.
+    pub fn rewatch_progress(&self) -> Option<String> {
+        self.rewatch.map(|_| format!("↻ {seen}/{total}", seen = self.rewatch_count(), total = self.total_text()))
+    }
+
+    /// The rewatch's progress while there is one, else its own.
+    pub fn current_progress(&self) -> String {
+        self.rewatch_progress().unwrap_or_else(|| self.progress())
+    }
+
+    /// The rewatch has nothing left to see. Not told where its files never
+    /// were (another machine): that one can't know of OVAs left to watch.
+    pub fn rewatch_over(&self) -> bool {
+        self.rewatch_seen() && self.next_up().is_none() && self.items.iter().any(|i| !i.files.is_empty())
+    }
+
+    /// The rewatch has seen everything its total counts.
+    pub fn rewatch_seen(&self) -> bool {
+        self.rewatch.is_some() && self.total().is_some_and(|t| t > 0 && self.rewatch_count() >= t as usize)
+    }
+
+    /// Why a rewatch can't start: it takes a series that finished airing,
+    /// that you have seen, and that is on disk in full.
+    pub fn rewatch_refusal(&self) -> Option<String> {
+        self.not_rewatchable().map(|why| format!("can't rewatch {title}: {why}", title = self.title))
+    }
+
+    fn not_rewatchable(&self) -> Option<String> {
+        let kind = self.counted_kind().as_str();
+        let Some(total) = self.total().filter(|t| *t > 0) else {
+            return Some(format!("how many {kind}s it has isn't known"));
+        };
+        if !self.finished_airing() {
+            return Some("it isn't known to have finished airing".into());
+        }
+        if self.status != SeriesStatus::Completed && !self.is_done() {
+            return Some("you haven't seen all of it yet".into());
+        }
+        let on_disk = self.counted_items().filter(|i| i.present()).count();
+        let missing = (total as usize).saturating_sub(on_disk);
+        (missing > 0).then(|| format!("{missing} of {total} {kind}s aren't on disk"))
     }
 
     /// What its total counts: episodes, or the movies or specials of an entry
@@ -419,12 +491,15 @@ impl Series {
         }
     }
 
+    /// The show has finished airing (a split series: its last part has, and
+    /// none is announced after it).
+    fn finished_airing(&self) -> bool {
+        self.airing_meta().is_some_and(|(m, _)| m.is_finished()) && !self.split.as_ref().is_some_and(|s| s.more)
+    }
+
     /// The show has finished airing and every episode has been watched.
     pub fn is_done(&self) -> bool {
-        // A split series: its last part finished, and none announced after it.
-        let finished =
-            self.airing_meta().is_some_and(|(m, _)| m.is_finished()) && !self.split.as_ref().is_some_and(|s| s.more);
-        finished && self.total().is_some_and(|t| t > 0 && self.whole_watched_count() >= t as usize)
+        self.finished_airing() && self.total().is_some_and(|t| t > 0 && self.whole_watched_count() >= t as usize)
     }
 
     /// Number of watched items that count toward the total (see
@@ -600,14 +675,14 @@ impl Series {
     /// here"). Unnumbered episodes are left alone: one may well be the finale.
     pub fn unwatched_through(&self, upto: EpNo) -> Vec<ItemKey> {
         self.episodes()
-            .filter(|i| i.key.ep.is_some_and(|e| e <= upto) && !i.state.is_watched())
+            .filter(|i| i.key.ep.is_some_and(|e| e <= upto) && !i.current().is_watched())
             .map(|i| i.key.clone())
             .collect()
     }
 
     /// Last time anything in the series was played.
     pub fn last_activity(&self) -> Option<i64> {
-        self.items.iter().filter_map(|i| i.state.at()).max()
+        self.items.iter().flat_map(|i| [i.state.at(), i.again.and_then(|a| a.at())]).flatten().max()
     }
 
     /// Newest file added.
@@ -1273,7 +1348,8 @@ fn fold_events(events: &[Event], rules: &[FoldRule]) -> Vec<Event> {
                 let mut e = e.clone();
                 if let EventBody::Watched { item, file, .. }
                 | EventBody::Progress { item, file, .. }
-                | EventBody::Unwatched { item, file, .. } = &mut e.body
+                | EventBody::Unwatched { item, file, .. }
+                | EventBody::RewatchReset { item, file, .. } = &mut e.body
                     && rule.owns(item, file.as_deref())
                 {
                     *item = rule.item(item);
@@ -1295,7 +1371,11 @@ fn fold_events(events: &[Event], rules: &[FoldRule]) -> Vec<Event> {
                 EventBody::Title { .. }
                 | EventBody::Meta { .. }
                 | EventBody::Unlink { .. }
-                | EventBody::Numbering { .. } => {
+                | EventBody::Numbering { .. }
+                // Rewatching the season isn't rewatching the series.
+                | EventBody::Rewatch { .. }
+                | EventBody::RewatchReset { .. }
+                | EventBody::RewatchEnd { .. } => {
                     return None;
                 }
                 _ => {}
@@ -1406,6 +1486,14 @@ fn add_history(building: &mut HashMap<String, Building>, state: &State, moved: &
         let b = building.entry(series.clone()).or_default();
         for item in items.keys() {
             b.items.entry(item.clone()).or_default();
+        }
+    }
+    // A rewatch alone doesn't make a key a series (its files may have moved).
+    for (series, r) in &state.rewatches {
+        if let Some(b) = building.get_mut(series) {
+            for item in r.items.keys() {
+                b.items.entry(item.clone()).or_default();
+            }
         }
     }
     for (series, s) in &state.series {
@@ -1609,12 +1697,15 @@ impl<'a> Lookups<'a> {
                 .unwrap_or_else(|| title_case(&key))
         });
         let states = state.items.get(&key);
+        let rewatch = state.rewatches.get(&key);
         let mut items: Vec<Item> = b
             .items
             .into_iter()
             .map(|(k, files)| {
                 let state = states.and_then(|m| m.get(&k)).copied().unwrap_or_default();
-                Item { key: k, files, state }
+                let again = rewatch.map(|r| r.items.get(&k).copied().unwrap_or_default());
+                let state = again.map_or(state, |again| crate::events::seen_in_either(state, again));
+                Item { key: k, files, state, again }
             })
             .collect();
         // Unnumbered episodes after the numbered ones (stable: by label).
@@ -1636,6 +1727,8 @@ impl<'a> Lookups<'a> {
             status_by: st.status_by,
             status_via: st.status_via,
             kept: st.kept,
+            rewatch: rewatch.map(|r| r.started),
+            rewatched: st.rewatched,
             folder,
             episodes_override: st.episodes,
             aliases,
@@ -2326,20 +2419,14 @@ impl Library {
         Some(&self.files[i])
     }
 
-    /// Followed (and optionally paused) series with something new on disk,
-    /// most recently active first.
+    /// Followed and rewatched (and optionally paused) series, those with
+    /// something to watch on disk first, most recently active first.
     pub fn up_next(&self, include_paused: bool) -> Vec<&Series> {
-        let mut v: Vec<&Series> = self
-            .series
-            .iter()
-            .filter(|s| s.status == SeriesStatus::Following || (include_paused && s.status == SeriesStatus::Paused))
-            .collect();
+        let paused = |s: &Series| s.status == SeriesStatus::Paused;
+        let active = |s: &Series| s.status == SeriesStatus::Following || (s.rewatch.is_some() && !paused(s));
+        let mut v: Vec<&Series> = self.series.iter().filter(|s| active(s) || (include_paused && paused(s))).collect();
         v.sort_by_cached_key(|s| {
-            (
-                s.next_up().is_none(),
-                s.status != SeriesStatus::Following,
-                std::cmp::Reverse(s.last_activity().max(s.last_added())),
-            )
+            (s.next_up().is_none(), !active(s), std::cmp::Reverse(s.last_activity().max(s.last_added())))
         });
         v
     }
@@ -2464,6 +2551,26 @@ mod tests {
 
     fn ep(n: u32) -> ItemKey {
         ItemKey::episode(EpNo::new(n))
+    }
+
+    /// A rewatch doesn't make a series of a key its files left, and isn't
+    /// over on a machine that never had the files.
+    #[test]
+    fn rewatches_without_files() {
+        let start = |s: &str| ev(5, EventBody::Rewatch { series: s.into() });
+        assert!(build(&[], &[start("old key")], &[]).series.is_empty());
+        let meta = SeriesMeta {
+            series: "show".into(),
+            anilist: Some(1),
+            episodes: Some(1),
+            status: Some("FINISHED".into()),
+            ..SeriesMeta::default()
+        };
+        let seen = |ts| ev(ts, EventBody::watched("show", ep(1)));
+        let lib = build(&[], &[seen(1), start("show"), seen(6)], &[meta]);
+        let s = lib.get("show").unwrap();
+        assert_eq!(s.rewatch_progress().unwrap(), "↻ 1/1");
+        assert!(s.rewatch_seen() && !s.rewatch_over());
     }
 
     #[test]
@@ -2893,6 +3000,7 @@ mod tests {
             key: ItemKey { kind, ep: ep.map(EpNo::new), label: label.into() },
             files: s.items[0].files.clone(),
             state: WatchState::default(),
+            again: None,
         };
         let added = [
             item(ItemKind::Extra, Some(3), "x3"),

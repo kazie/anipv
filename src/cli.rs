@@ -136,6 +136,15 @@ enum Cmd {
         /// The merged-away name (key or title, as shown under "also:").
         key: String,
     },
+    /// Watch a finished series again from the start: it is in Up next until
+    /// you've seen it all, and your history stays as it is.
+    Rewatch {
+        /// Series title, key or fuzzy query.
+        series: String,
+        /// Stop the rewatch instead.
+        #[arg(long)]
+        stop: bool,
+    },
     /// You've seen a series and everything before it in its franchise: mark
     /// them watched and completed, and follow the next entry.
     CatchUp {
@@ -281,6 +290,10 @@ fn run(cli: Cli) -> Result<()> {
             let ctx = Ctx::load()?;
             writing(&ctx, &mut out, |s, out| unmerge(&ctx, s, &key, out))
         }
+        Cmd::Rewatch { series, stop } => {
+            let ctx = Ctx::load()?;
+            writing(&ctx, &mut out, |s, out| rewatch(&ctx, s, &series, stop, out))
+        }
         Cmd::CatchUp { series, dry_run } => {
             let ctx = Ctx::load()?;
             writing_unless(dry_run, &ctx, &mut out, |s, out| catch_up(&ctx, s, &series, dry_run, out))
@@ -409,6 +422,9 @@ fn report_automated(done: &crate::app::Automated, out: &mut impl Write) -> std::
     for title in &done.completed {
         writeln!(out, "{ok} {title} completed: all episodes watched", ok = green("✓"), title = bold(title))?;
     }
+    for title in &done.rewatched {
+        writeln!(out, "{ok} rewatched {title}", ok = green("✓"), title = bold(title))?;
+    }
     for (title, after) in &done.followed {
         let (ok, title) = (green("→"), bold(title));
         writeln!(out, "{ok} {title} is now following: the next entry after {after}")?;
@@ -519,6 +535,23 @@ fn unmerge(ctx: &Ctx, s: &mut Session, key: &str, out: &mut impl Write) -> Resul
     };
     let recorded = ctx.unmerge(lib, [from])?;
     writeln!(out, "{ok} {key} is a separate series again", ok = green("✓"), key = lib.current_key(from))?;
+    s.add(ctx, recorded);
+    Ok(())
+}
+
+fn rewatch(ctx: &Ctx, s: &mut Session, query: &str, stop: bool, out: &mut impl Write) -> Result<()> {
+    let series = find_series(&s.lib, query)?;
+    let (ok, title) = (green("✓"), bold(&series.title));
+    let recorded = if stop {
+        let recorded = ctx.end_rewatch(series)?;
+        let what = if series.rewatch_seen() { "rewatched" } else { "stopped rewatching" };
+        writeln!(out, "{ok} {what} {title} ({progress})", progress = series.rewatch_progress().unwrap_or_default())?;
+        recorded
+    } else {
+        let recorded = ctx.start_rewatch(series)?;
+        writeln!(out, "{ok} rewatching {title}: it is in Up next")?;
+        recorded
+    };
     s.add(ctx, recorded);
     Ok(())
 }
@@ -846,7 +879,7 @@ fn next(ctx: &Ctx, paused: bool, out: &mut impl Write) -> Result<()> {
             out,
             "{title} {next:>10} {new:>4} {progress:>9} {active:>8}  {airing}",
             new = if new > 0 { green(&format!("{new:>4}")) } else { dim(&format!("{new:>4}")) },
-            progress = s.progress(),
+            progress = s.current_progress(),
             airing = dim(&s.airing_text(now))
         )?;
         if let Some(place) = lib.franchise_place(&s.key) {
@@ -892,7 +925,11 @@ fn ls(ctx: &Ctx, wanted: &[SeriesStatus], all: bool, out: &mut impl Write) -> Re
 }
 
 fn state_glyph(st: &WatchState) -> String {
-    let g = st.glyph();
+    colored_glyph(st.glyph(), st)
+}
+
+/// The marker `g` in the colour of `st`.
+fn colored_glyph(g: &str, st: &WatchState) -> String {
     match st {
         WatchState::Watched { .. } => green(g),
         WatchState::Started { .. } => yellow(g),
@@ -913,6 +950,12 @@ fn show(ctx: &Ctx, query: &str, all: bool, out: &mut impl Write) -> Result<()> {
     )?;
     for n in s.status_via.and_then(crate::events::StatusVia::label).into_iter().chain(s.note.as_deref()) {
         writeln!(out, "  {note}", note = dim(n))?;
+    }
+    if let Some(progress) = s.rewatch_progress() {
+        writeln!(out, "  {label} {progress}", label = dim("rewatch:"))?;
+    }
+    if s.rewatched > 0 {
+        writeln!(out, "  {label} {n}×", label = dim("seen:"), n = s.rewatched + 1)?;
     }
     if !s.aliases.is_empty() {
         writeln!(out, "  {label} {names}", label = dim("also:"), names = s.aliases.join(", "))?;
@@ -959,12 +1002,14 @@ fn show(ctx: &Ctx, query: &str, all: bool, out: &mut impl Write) -> Result<()> {
             ItemKind::Movie => cyan(" movie"),
         };
         let file = it.best_file().map_or_else(|| red("(not on disk)"), crate::library::FileRef::name);
-        let extra = match it.state {
-            WatchState::Started { .. } => it.state.percent().map_or_default(|p| yellow(&format!(" {p}"))),
+        let current = it.current();
+        let extra = match current {
+            WatchState::Started { .. } => current.percent().map_or_default(|p| yellow(&format!(" {p}"))),
             WatchState::Watched { at } => dim(&format!(" {when}", when = ago(at, now))),
-            WatchState::Unwatched => String::new(),
+            // Seen before the rewatch.
+            WatchState::Unwatched => it.state.at().map_or_default(|at| dim(&format!(" {when}", when = ago(at, now)))),
         };
-        let (glyph, item, file) = (state_glyph(&it.state), it.key.describe(), dim(&file));
+        let (glyph, item, file) = (colored_glyph(it.glyph(), &current), it.key.describe(), dim(&file));
         writeln!(out, " {glyph} {item:>8}{kind}{extra}  {file}")?;
     }
     Ok(())
@@ -1202,6 +1247,14 @@ fn doctor(ctx: &Ctx, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+fn state_json(state: WatchState) -> serde_json::Value {
+    match state {
+        WatchState::Unwatched => serde_json::json!("unwatched"),
+        WatchState::Started { pos, dur, at } => serde_json::json!({"started": {"pos": pos, "dur": dur, "at": at}}),
+        WatchState::Watched { at } => serde_json::json!({"watched": at}),
+    }
+}
+
 fn export(ctx: &Ctx, out: &mut impl Write) -> Result<()> {
     let lib = ctx.library()?;
     let series: Vec<serde_json::Value> = lib
@@ -1218,13 +1271,13 @@ fn export(ctx: &Ctx, out: &mut impl Write) -> Result<()> {
                 "aliases": s.aliases,
                 "anilist": s.anilist_id(),
                 "total": s.total(),
+                // When the rewatch in progress started, and how many were finished.
+                "rewatch": s.rewatch,
+                "rewatched": s.rewatched,
                 "items": s.items.iter().map(|i| serde_json::json!({
                     "item": i.key,
-                    "state": match i.state {
-                        WatchState::Unwatched => serde_json::json!("unwatched"),
-                        WatchState::Started { pos, dur, at } => serde_json::json!({"started": {"pos": pos, "dur": dur, "at": at}}),
-                        WatchState::Watched { at } => serde_json::json!({"watched": at}),
-                    },
+                    "state": state_json(i.state),
+                    "rewatch": i.again.map(state_json),
                     "files": i.files.iter().filter(|f| f.present).map(|f| f.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })

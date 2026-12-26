@@ -51,7 +51,10 @@ impl EventBody {
     /// The item an event is about, if it is an item event.
     pub fn item(&self) -> Option<&ItemKey> {
         match self {
-            Self::Watched { item, .. } | Self::Progress { item, .. } | Self::Unwatched { item, .. } => Some(item),
+            Self::Watched { item, .. }
+            | Self::Progress { item, .. }
+            | Self::Unwatched { item, .. }
+            | Self::RewatchReset { item, .. } => Some(item),
             _ => None,
         }
     }
@@ -59,7 +62,10 @@ impl EventBody {
     /// The file name an item event recorded, if any.
     pub fn file(&self) -> Option<&str> {
         match self {
-            Self::Watched { file, .. } | Self::Progress { file, .. } | Self::Unwatched { file, .. } => file.as_deref(),
+            Self::Watched { file, .. }
+            | Self::Progress { file, .. }
+            | Self::Unwatched { file, .. }
+            | Self::RewatchReset { file, .. } => file.as_deref(),
             _ => None,
         }
     }
@@ -74,6 +80,9 @@ impl EventBody {
             | Self::Title { series, .. }
             | Self::Meta { series, .. }
             | Self::Numbering { series, .. }
+            | Self::Rewatch { series }
+            | Self::RewatchReset { series, .. }
+            | Self::RewatchEnd { series, .. }
             | Self::Unlink { series } => Some(series),
             Self::Alias { .. } | Self::Unalias { .. } | Self::Split { .. } | Self::Unsplit { .. } | Self::Unknown => {
                 None
@@ -237,6 +246,33 @@ pub enum EventBody {
         /// to that one (relinked or rematched to another, it doesn't).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anilist: Option<u64>,
+    },
+    /// Watch a series again from the start. Until its
+    /// [`EventBody::RewatchEnd`], what is watched counts for the rewatch,
+    /// and the watch state from before stays as it is (see [`Rewatch`]).
+    Rewatch {
+        /// Series key.
+        series: String,
+    },
+    /// Back to not seen yet in the rewatch; watched before stays watched.
+    RewatchReset {
+        /// Series key.
+        series: String,
+        /// Item within the series.
+        item: ItemKey,
+        /// A file name of the item, kept as evidence for re-keying.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// The rewatch started at `started` is over.
+    RewatchEnd {
+        /// Series key.
+        series: String,
+        /// `ts` of the [`EventBody::Rewatch`] it ends: one recorded on
+        /// another device doesn't end a rewatch started since.
+        started: i64,
+        /// Seen to the end, not stopped early.
+        finished: bool,
     },
     /// An event kind this version does not know.
     #[serde(other)]
@@ -758,6 +794,30 @@ pub struct SeriesState {
     /// Where the linked entry starts in its episode numbers (see
     /// [`EventBody::Numbering`]).
     pub numbering: Option<(u32, Option<u64>)>,
+    /// Rewatches seen to the end.
+    pub rewatched: u32,
+    /// When the latest rewatch started: a copy of that event (a log
+    /// duplicated by a sync tool) doesn't start another.
+    last_rewatch: Option<i64>,
+}
+
+/// A rewatch in progress (see [`EventBody::Rewatch`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rewatch {
+    /// When it started: its identity.
+    pub started: i64,
+    /// Later starts while it was in progress (on a device that didn't know of
+    /// it yet): the same rewatch, so an end naming one of them ends it.
+    also: std::collections::BTreeSet<i64>,
+    /// Watch state of the items played in it. It is added to the series' own
+    /// once the rewatch ends.
+    pub items: HashMap<ItemKey, WatchState>,
+}
+
+/// An item's own watch state with what it is in a rewatch added: seen in
+/// either is seen (when first, if it was seen before).
+pub fn seen_in_either(own: WatchState, again: WatchState) -> WatchState {
+    if own.is_watched() || again == WatchState::Unwatched { own } else { again }
 }
 
 impl SeriesState {
@@ -851,6 +911,8 @@ pub struct State {
     pub items: HashMap<String, HashMap<ItemKey, WatchState>>,
     /// Per-series state, keyed by resolved series key.
     pub series: HashMap<String, SeriesState>,
+    /// Rewatches in progress, per resolved series key.
+    pub rewatches: HashMap<String, Rewatch>,
     /// Alias map: merged-away key → target key (unresolved, keys read through
     /// the legacy map, see [`rekey`]).
     pub aliases: HashMap<String, String>,
@@ -875,6 +937,15 @@ impl State {
     #[cfg(test)]
     pub fn replay(events: &[Event]) -> Self {
         Self::replay_with(events, &HashMap::new())
+    }
+
+    /// Where item events of series `key` go: its rewatch in progress, else
+    /// its own watch state.
+    fn playing(&mut self, key: String) -> &mut HashMap<ItemKey, WatchState> {
+        match self.rewatches.get_mut(&key) {
+            Some(r) => &mut r.items,
+            None => self.items.entry(key).or_default(),
+        }
     }
 
     /// Replay ordered events into state.
@@ -935,11 +1006,11 @@ impl State {
                         state.file_hints.insert(key.clone(), f.clone());
                     }
                     let item = item_now(&key, item);
-                    state.items.entry(key).or_default().insert(item, WatchState::Watched { at: ev.ts });
+                    state.playing(key).insert(item, WatchState::Watched { at: ev.ts });
                 }
                 EventBody::Progress { item, pos, dur, .. } => {
                     let item = item_now(&key, item);
-                    let slot = state.items.entry(key).or_default().entry(item).or_default();
+                    let slot = state.playing(key).entry(item).or_default();
                     // Re-watching doesn't un-watch.
                     if !slot.is_watched() {
                         // Older logs may carry a duration of 0 for "unknown".
@@ -949,7 +1020,41 @@ impl State {
                 }
                 EventBody::Unwatched { item, .. } => {
                     let item = item_now(&key, item);
+                    if let Some(r) = state.rewatches.get_mut(&key) {
+                        r.items.remove(&item);
+                    }
                     state.items.entry(key).or_default().insert(item, WatchState::Unwatched);
+                }
+                EventBody::RewatchReset { item, .. } => {
+                    let item = item_now(&key, item);
+                    if let Some(r) = state.rewatches.get_mut(&key) {
+                        r.items.remove(&item);
+                    }
+                }
+                EventBody::Rewatch { .. } => {
+                    let s = state.series.entry(key.clone()).or_default();
+                    if let Some(r) = state.rewatches.get_mut(&key) {
+                        if r.started != ev.ts {
+                            r.also.insert(ev.ts);
+                        }
+                    } else if s.last_rewatch != Some(ev.ts) {
+                        s.last_rewatch = Some(ev.ts);
+                        state.rewatches.insert(key, Rewatch { started: ev.ts, ..Rewatch::default() });
+                    }
+                }
+                EventBody::RewatchEnd { started, finished, .. } => {
+                    let ends = |r: &Rewatch| r.started == *started || r.also.contains(started);
+                    if !state.rewatches.get(&key).is_some_and(ends) {
+                        continue;
+                    }
+                    let seen = state.rewatches.remove(&key).unwrap_or_default();
+                    state.series.entry(key.clone()).or_default().rewatched += u32::from(*finished);
+                    let items = state.items.entry(key).or_default();
+                    for (item, now) in seen.items {
+                        let slot = items.entry(item).or_default();
+                        // Seen again: from then on.
+                        *slot = if now.is_watched() { now } else { seen_in_either(*slot, now) };
+                    }
                 }
                 EventBody::SeriesStatus { status, note, auto, keep, via, .. } => {
                     let s = state.series.entry(key).or_default();
@@ -1648,6 +1753,55 @@ mod tests {
         assert!(loaded.events.is_empty());
     }
 
+    /// What is watched during a rewatch leaves the history before it alone
+    /// until it ends; only one seen to the end counts, once per rewatch.
+    #[test]
+    fn rewatches_leave_the_history_alone() {
+        let ep = |n| ItemKey::episode(EpNo::new(n));
+        let start = |ts| ev(ts, "desk", EventBody::Rewatch { series: "s".into() });
+        let end =
+            |ts, started, finished| ev(ts, "desk", EventBody::RewatchEnd { series: "s".into(), started, finished });
+        let reset = |ts, n| ev(ts, "desk", EventBody::RewatchReset { series: "s".into(), item: ep(n), file: None });
+        let mut log = vec![
+            ev(1, "desk", watched("s", 1)),
+            ev(2, "desk", watched("s", 2)),
+            start(10),
+            // Started on another device before it knew: the same rewatch.
+            start(11),
+            ev(12, "desk", watched("s", 1)),
+            ev(13, "desk", watched("s", 2)),
+            reset(14, 2),
+        ];
+        let state = State::replay(&log);
+        assert_eq!(state.item("s", &ep(1)), WatchState::Watched { at: 1 });
+        assert_eq!(state.rewatches["s"].started, 10);
+        assert_eq!(state.rewatches["s"].items, HashMap::from([(ep(1), WatchState::Watched { at: 12 })]));
+        // The end of another rewatch doesn't end this one.
+        log.push(end(15, 9, true));
+        assert_eq!(State::replay(&log).rewatches.len(), 1);
+        // Stopped: not counted, what was seen again is kept as seen then.
+        log.push(end(16, 10, false));
+        let state = State::replay(&log);
+        assert!(state.rewatches.is_empty());
+        assert_eq!(state.series["s"].rewatched, 0);
+        assert_eq!(state.item("s", &ep(1)), WatchState::Watched { at: 12 });
+        assert_eq!(state.item("s", &ep(2)), WatchState::Watched { at: 2 });
+        // Stopped where it was started later: the same rewatch, so over.
+        let joined = [start(10), start(11), end(12, 11, false)];
+        assert!(State::replay(&joined).rewatches.is_empty());
+        // Finished on two devices, and the whole log twice: counted once.
+        log.extend([start(20), end(21, 20, true), end(22, 20, true)]);
+        let twice: Vec<Event> = log.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+        assert_eq!(State::replay(&log).series["s"].rewatched, 1);
+        assert_eq!(State::replay(&twice), State::replay(&log));
+        // Unwatching (by a version that knows no rewatches) resets both.
+        log.extend([start(30), ev(31, "desk", watched("s", 1))]);
+        log.push(ev(32, "desk", EventBody::Unwatched { series: "s".into(), item: ep(1), file: None }));
+        let state = State::replay(&log);
+        assert_eq!(state.item("s", &ep(1)), WatchState::Unwatched);
+        assert!(state.rewatches["s"].items.is_empty());
+    }
+
     fn arb_body() -> impl Strategy<Value = EventBody> {
         let series = prop::sample::select(vec!["a", "b", "c"]);
         let ep = 1u32..4;
@@ -1669,6 +1823,17 @@ mod tests {
                 .prop_map(|(s, st)| EventBody::status(s, st, None)),
             (series.clone(), prop::sample::select(vec![SeriesStatus::Following, SeriesStatus::Completed]))
                 .prop_map(|(s, st)| EventBody::status_auto(s, st, None)),
+            series.clone().prop_map(|s| EventBody::Rewatch { series: s.into() }),
+            (series.clone(), 0i64..12, any::<bool>()).prop_map(|(s, started, finished)| EventBody::RewatchEnd {
+                series: s.into(),
+                started,
+                finished
+            }),
+            (series.clone(), 1u32..4).prop_map(|(s, n)| EventBody::RewatchReset {
+                series: s.into(),
+                item: ItemKey::episode(EpNo::new(n)),
+                file: None
+            }),
             (series.clone(), series).prop_map(|(a, b)| EventBody::Alias { from: a.into(), to: b.into() }),
         ]
     }

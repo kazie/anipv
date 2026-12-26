@@ -38,8 +38,10 @@ history. anipv replaces that:
   openings/endings, previews, multi-episode files. Parsed and grouped, with a
   test corpus covering each naming convention.
 - **Statuses**: following, paused ("dropped too early, might resume"), dropped
-  (with a note), completed, skipped. A status you set on a series you've already
-  finished stays, so you can follow it again for a rewatch.
+  (with a note), completed, skipped.
+- **Rewatches**: `A` on a series you've finished puts it back in Up next from
+  episode 1 and counts how far you are (`↻ 5/26`). Your history and its status
+  stay as they are, and it ends after the last episode.
 - **Franchises**: seasons, sequels and the numbered entries of a franchise
   folder (`Monogatari Series/01 - Bakemonogatari`, `02 - …`) are grouped and
   ordered for watching, from folder numbers, season markers and AniList's
@@ -179,6 +181,7 @@ anipv play frieren --print            # just print the mpv command
 anipv mark "grand blue" 1-12          # mark watched
 anipv status "k-on" dropped --note "not for me"
 anipv merge "even the student council" "seitokai ni mo ana"
+anipv rewatch "cowboy bebop"          # again from episode 1 (--stop ends it)
 anipv catch-up owarimonogatari        # seen it and all before it: follow the next entry
 anipv split "carole & tuesday" "Mini Series"   # another anime kept in a show's folder
 anipv show frieren
@@ -332,10 +335,11 @@ direnv, and asks you to leave a `nix develop` shell first.
 - The SVG screenshots are drawn with a fixed clock, so `just screenshots`
   changes them only when the screens change. The GIF is recorded in real time
   and never comes out byte-identical; `just record` also writes
-  `assets/tapes/all.txt`, the screen as text after each step of the tape. If
-  `git diff assets/tapes/all.txt` shows nothing, the demo didn't change (only
-  timing or colors can differ) and `git restore assets/img/demo.gif` drops the
-  new GIF.
+  `assets/tapes/all.txt`, the screen as text after each step of the tape. If that
+  shows the same demo (apart from the player's clock and progress bar), it puts
+  the committed recording back. A change in colors alone doesn't show in the
+  text; to keep that GIF, run `just demo-home` and then
+  `PATH="$PWD/target/debug:$PATH" vhs assets/tapes/all.tape`.
 - CI runs fmt, clippy, tests on stable and MSRV, docs and `cargo-deny`, and
   checks the Nix flake. Dependabot keeps crates, actions and `flake.lock`
   current.

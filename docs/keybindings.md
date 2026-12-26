@@ -31,6 +31,7 @@ Press `?` in the TUI to see these at any time.
 | `space` | queue next new episode; down when none are left |
 | `a` | queue all new episodes |
 | `w` | mark next episode watched without playing |
+| `A` | stop a rewatch |
 | `i` | include paused series |
 | `⏎` | open series |
 
@@ -57,6 +58,7 @@ Press `?` in the TUI to see these at any time.
 | `R` | rename |
 | `L` | link AniList id |
 | `F` | fold franchises to the entry you're at |
+| `A` | rewatch a finished series (again: stop) |
 | `C` | catch up: this and earlier entries watched |
 | `⏎ / space` | open series |
 
@@ -77,6 +79,7 @@ Press `?` in the TUI to see these at any time.
 | `W` | mark everything up to here watched |
 | `C` | catch up: this and earlier entries watched |
 | `a` | queue all new |
+| `A` | rewatch a finished series (again: stop) |
 | `x` | show / hide extras |
 | `d` | show / hide episodes not on disk |
 | `esc` | back |

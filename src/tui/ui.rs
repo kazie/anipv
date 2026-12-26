@@ -86,6 +86,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Some(Popup::Input { purpose, text, .. }) => draw_input(f, &purpose.prompt(), text),
         Some(Popup::ConfirmQuit) => draw_confirm(f, app.playing.is_some()),
+        Some(Popup::Rewatch { series, end }) => draw_rewatch(f, &app.lib, series, *end),
         Some(Popup::CatchUp { prompt, .. }) => draw_catch_up(f, prompt),
         Some(Popup::Unmerge { names, .. }) => draw_unmerge(f, names),
         None => {}
@@ -248,9 +249,15 @@ fn airing_style(airing: Option<(String, bool)>) -> Span<'static> {
     }
 }
 
-/// `▶` if queued, otherwise the watch-state glyph.
-fn mark_span(queued: bool, st: &WatchState) -> Span<'static> {
-    if queued { Span::styled("▶", Style::new().fg(ACCENT).bold()) } else { Span::styled(st.glyph(), state_style(st)) }
+/// `▶` if queued, otherwise the marker `glyph` in the colour of `st`.
+fn mark_span(queued: bool, glyph: &'static str, st: &WatchState) -> Span<'static> {
+    if queued { Span::styled("▶", Style::new().fg(ACCENT).bold()) } else { Span::styled(glyph, state_style(st)) }
+}
+
+/// [`mark_span`] of an item (see [`Item::glyph`]).
+fn item_mark(queued: bool, item: Option<&Item>) -> Span<'static> {
+    let state = item.map_or_default(Item::current);
+    mark_span(queued, item.map_or_else(|| state.glyph(), Item::glyph), &state)
 }
 
 fn draw_upnext(f: &mut Frame, app: &mut App, area: Rect) {
@@ -265,7 +272,7 @@ fn draw_upnext(f: &mut Frame, app: &mut App, area: Rect) {
             let next = new.first().copied();
             let queued = new.iter().filter(|i| queued_set.contains(&(s.key.as_str(), &i.key))).count();
             let next_txt = next.map_or_else(|| "—".into(), |i| i.key.describe_short());
-            let started = next.and_then(|i| i.state.percent()).map_or_default(|p| format!(" ◐{p}"));
+            let started = next.and_then(|i| i.current().percent()).map_or_default(|p| format!(" ◐{p}"));
             let title_style =
                 if s.status == SeriesStatus::Paused { Style::new().fg(Color::Yellow) } else { Style::new() };
             let new_cell = match (new.len(), queued) {
@@ -282,7 +289,7 @@ fn draw_upnext(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(title),
                 Cell::from(format!("{next_txt}{started}")).style(next_style),
                 new_cell,
-                Cell::from(s.progress()),
+                Cell::from(s.current_progress()),
                 Cell::from(ago_opt(s.last_activity(), ts)).dark_gray(),
                 Cell::from(airing_span(s, ts)),
             ])
@@ -435,11 +442,10 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|fi| {
             let series = app.lib.get(&fi.series);
             let item: Option<&Item> = series.and_then(|s| fi.items.first().and_then(|k| s.item(k)));
-            let state = item.map_or_default(|i| i.state);
             let queued = fi.items.iter().any(|k| queued_set.contains(&(fi.series.as_str(), k)));
             let status = series.map_or_default(|s| s.status);
             Row::new(vec![
-                Cell::from(Line::from(mark_span(queued, &state))),
+                Cell::from(Line::from(item_mark(queued, item))),
                 Cell::from(ago(fi.file.added(), ts)).dark_gray(),
                 Cell::from(series.map_or_default(|s| s.title.clone())).fg(if status == SeriesStatus::Untracked {
                     Color::Reset
@@ -475,7 +481,7 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
         .zip(window.range.clone())
         .map(|(q, i)| {
             let s = app.lib.get(&q.series);
-            let st = s.and_then(|s| s.item(&q.item)).map_or_default(|i| i.state);
+            let st = s.and_then(|s| s.item(&q.item)).map_or_default(Item::current);
             let resume = st.resume_at().and_then(|_| st.percent()).map_or_default(|p| format!("resume {p}"));
             let row = Row::new(vec![
                 Cell::from((i + 1).to_string()).dark_gray(),
@@ -564,8 +570,14 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     // Line 2: how far you are, and a note of your own; at the right, the
     // franchise's entries (on a line of their own when there's no room).
     let mut facts: Vec<Vec<Span<'static>>> = vec![shown.progress.clone()];
+    if let Some(progress) = s.rewatch_progress() {
+        facts.push(vec![Span::styled(progress.replacen('↻', "↻ rewatch", 1), Style::new().fg(ACCENT))]);
+    } else if s.rewatched > 0 {
+        facts.push(vec![Span::styled(format!("seen {n}×", n = s.rewatched + 1), dim)]);
+    }
+    // In a rewatch nothing is new: it says how far you are.
     let new = shown.new;
-    if new > 0 {
+    if new > 0 && s.rewatch.is_none() {
         facts.push(vec![Span::styled(format!("{new} new"), Style::new().green())]);
     }
     if let Some(m) = shown.meta {
@@ -674,11 +686,12 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
                 ItemKind::Movie => ("movie", Style::new().fg(Color::Cyan)),
             };
             let pending = app.pending_reset.as_ref().is_some_and(|(k, item)| *k == s.key && *item == it.key);
-            let when = match it.state {
+            let when = match it.current() {
                 _ if pending => Span::styled("⌫ again", Style::new().yellow().bold()),
                 WatchState::Watched { at } => Span::styled(ago(at, ts), Style::new().dark_gray()),
                 WatchState::Started { pos, dur, .. } => Span::styled(position_text(pos, dur), Style::new().yellow()),
-                WatchState::Unwatched => Span::raw(""),
+                // Seen before the rewatch.
+                WatchState::Unwatched => Span::styled(ago_opt(it.state.at(), ts), Style::new().dark_gray()),
             };
             let file = match it.best_file() {
                 Some(fr) => Span::styled(fr.name(), Style::new().dark_gray()),
@@ -698,7 +711,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             Row::new(vec![
-                Cell::from(Line::from(mark_span(queued_set.contains(&(s.key.as_str(), &it.key)), &it.state))),
+                Cell::from(Line::from(item_mark(queued_set.contains(&(s.key.as_str(), &it.key)), Some(it)))),
                 Cell::from(Line::from(label)),
                 Cell::from(kind).style(kind_style),
                 Cell::from(Line::from(when)),
@@ -1248,6 +1261,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("space", "queue next new episode; down when none are left"),
             ("a", "queue all new episodes"),
             ("w", "mark next episode watched without playing"),
+            ("A", "stop a rewatch"),
             ("i", "include paused series"),
             ("⏎", "open series"),
         ],
@@ -1274,6 +1288,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("R", "rename"),
             ("L", "link AniList id"),
             ("F", "fold franchises to the entry you're at"),
+            ("A", "rewatch a finished series (again: stop)"),
             ("C", "catch up: this and earlier entries watched"),
             ("⏎ / space", "open series"),
         ],
@@ -1294,6 +1309,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("W", "mark everything up to here watched"),
             ("C", "catch up: this and earlier entries watched"),
             ("a", "queue all new"),
+            ("A", "rewatch a finished series (again: stop)"),
             ("x", "show / hide extras"),
             ("d", "show / hide episodes not on disk"),
             ("esc", "back"),
@@ -1477,7 +1493,7 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         WatchState::Unwatched
                     };
-                    let mark = mark_span(queued_dirs.iter().any(|d| dir.contains(d)), &state);
+                    let mark = mark_span(queued_dirs.iter().any(|d| dir.contains(d)), state.glyph(), &state);
                     // A search hit shows where it is, from the folder you're in.
                     let name = if searching { e.path_from(&app.tree_at, &app.lib) } else { dir.name() };
                     let series = match stats.series.len() {
@@ -1500,12 +1516,11 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
                     let fi = &app.lib.files[*i];
                     let series = app.lib.get(&fi.series);
                     let item: Option<&Item> = series.and_then(|s| fi.items.first().and_then(|k| s.item(k)));
-                    let state = item.map_or_default(|i| i.state);
                     let queued = fi.items.iter().any(|k| queued_set.contains(&(fi.series.as_str(), k)));
                     let items = fi.items.iter().map(ItemKey::describe).collect::<Vec<_>>().join(",");
                     let status = series.map_or_default(|s| s.status);
                     Row::new(vec![
-                        Cell::from(Line::from(mark_span(queued, &state))),
+                        Cell::from(Line::from(item_mark(queued, item))),
                         Cell::from(if searching { e.path_from(&app.tree_at, &app.lib) } else { fi.file.name() }),
                         Cell::from(items),
                         Cell::from(ago(fi.file.added(), ts)).dark_gray(),
@@ -1550,6 +1565,20 @@ fn draw_unmerge(f: &mut Frame, names: &[String]) {
     let (question, keys) =
         ("Make these names series of their own again?", "y/Enter splits them off, any other key cancels");
     draw_yes_no(f, "Undo merges", question, &names.join(", "), keys);
+}
+
+fn draw_rewatch(f: &mut Frame, lib: &Library, series: &str, end: bool) {
+    let Some(s) = lib.get(series) else { return };
+    let question = match (end, s.rewatch_seen()) {
+        (false, _) => "Watch it again from the start? Your history stays as it is.",
+        (true, true) => "Finish the rewatch without what is left on disk?",
+        (true, false) => "Stop the rewatch? Your history stays as it is.",
+    };
+    let what = match s.rewatch_progress().filter(|_| end) {
+        Some(progress) => format!("{title} {progress}", title = s.title),
+        None => s.title.clone(),
+    };
+    draw_yes_no(f, "Rewatch", question, &what, "y/Enter confirms, any other key cancels");
 }
 
 fn draw_catch_up(f: &mut Frame, prompt: &str) {

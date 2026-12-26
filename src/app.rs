@@ -133,12 +133,14 @@ pub struct Automated {
     /// Series followed as the next entry of their franchise: their title, and
     /// the completed entry's before them.
     pub followed: Vec<(String, String)>,
+    /// Titles of the series whose rewatch was seen to the end.
+    pub rewatched: Vec<String>,
 }
 
 impl Automated {
     /// Nothing was recorded.
     pub fn is_empty(&self) -> bool {
-        self.completed.is_empty() && self.followed.is_empty()
+        self.completed.is_empty() && self.followed.is_empty() && self.rewatched.is_empty()
     }
 
     /// One line saying what was recorded, for a status message.
@@ -150,6 +152,9 @@ impl Automated {
         if !self.followed.is_empty() {
             let titles: Vec<&str> = self.followed.iter().map(|(t, _)| t.as_str()).collect();
             parts.push(format!("following the next entry: {titles}", titles = titles.join(", ")));
+        }
+        if !self.rewatched.is_empty() {
+            parts.push(format!("rewatched {titles}", titles = self.rewatched.join(", ")));
         }
         format!("✓ {parts}", parts = parts.join(" · "))
     }
@@ -428,7 +433,8 @@ impl Ctx {
         }])
     }
 
-    /// Set a series' status. Returns the recorded event.
+    /// Set a series' status. Returns the recorded events. Dropping, skipping
+    /// or untracking it ends a rewatch; pausing it keeps your place.
     ///
     /// A status other than completed chosen for a series that is already
     /// finished and all watched (see [`Series::is_all_watched`]; in `lib`,
@@ -452,6 +458,9 @@ impl Ctx {
             }
             bodies.push(remote_link(s));
         }
+        if matches!(status, SeriesStatus::Dropped | SeriesStatus::Skipped | SeriesStatus::Untracked) {
+            bodies.extend(lib.get(series).and_then(rewatch_end));
+        }
         bodies.push(EventBody::SeriesStatus { series: series.into(), status, note, auto: false, keep, via: None });
         self.record(bodies)
     }
@@ -465,6 +474,8 @@ impl Ctx {
     /// [`Library::partial_history`]). Returns the recorded events and what
     /// they did.
     ///
+    /// Also ends rewatches with nothing left to see.
+    ///
     /// Due after anything that changes watch state, statuses or metadata: the
     /// TUI runs it on every reload ([`Ctx::library_completed`], which also
     /// returns the library with them recorded), the CLI after every command
@@ -473,6 +484,10 @@ impl Ctx {
         let mut done = Automated::default();
         let mut bodies = Vec::new();
         if !lib.partial_history {
+            for s in lib.series.iter().filter(|s| s.rewatch_over()) {
+                bodies.extend(rewatch_end(s));
+                done.rewatched.push(s.title.clone());
+            }
             // Statuses as they will be once what is decided here is recorded.
             // Over every entry franchise stops name (see `Library::entry`).
             let mut status: Vec<SeriesStatus> = lib.series.iter().chain(&lib.remote).map(|s| s.status).collect();
@@ -539,18 +554,44 @@ impl Ctx {
         self.record(mark_events(s, items, watched))
     }
 
+    /// Start watching `s` again from the start (see
+    /// [`crate::events::Rewatch`]); an error when it can't (see
+    /// [`Series::rewatch_refusal`]) or is being rewatched.
+    pub fn start_rewatch(&self, s: &Series) -> Result<Recorded> {
+        if let Some(progress) = s.rewatch_progress() {
+            bail!("{title} is being rewatched already ({progress})", title = s.title);
+        }
+        if let Some(why) = s.rewatch_refusal() {
+            bail!(why);
+        }
+        self.record([EventBody::Rewatch { series: s.key.clone() }])
+    }
+
+    /// End the rewatch of `s`: finished if only specials and movies are
+    /// left, else stopped early.
+    pub fn end_rewatch(&self, s: &Series) -> Result<Recorded> {
+        let end = rewatch_end(s).with_context(|| format!("{title} isn't being rewatched", title = s.title))?;
+        self.record([end])
+    }
+
     /// Record a [`CatchUp`] (see [`catch_up`]).
     pub fn catch_up(&self, plan: CatchUp) -> Result<Recorded> {
         self.record(plan.events)
     }
 }
 
-/// The events [`Ctx::mark`] records.
+/// The event that ends the rewatch of `s`, if there is one.
+fn rewatch_end(s: &Series) -> Option<EventBody> {
+    s.rewatch.map(|started| EventBody::RewatchEnd { series: s.key.clone(), started, finished: s.rewatch_seen() })
+}
+
+/// The events [`Ctx::mark`] records. During a rewatch, they are about it:
+/// unwatching leaves what was watched before alone.
 pub fn mark_events(s: &Series, items: &[ItemKey], watched: bool) -> Vec<EventBody> {
     let changes = |k: &ItemKey| match (s.item(k), watched) {
         (None, watched) => watched,
-        (Some(i), true) => !i.state.is_watched(),
-        (Some(i), false) => !matches!(i.state, WatchState::Unwatched),
+        (Some(i), true) => !i.current().is_watched(),
+        (Some(i), false) => !matches!(i.current(), WatchState::Unwatched),
     };
     let mut seen = HashSet::new();
     let items: Vec<&ItemKey> = items.iter().filter(|&k| seen.insert(k) && changes(k)).collect();
@@ -561,6 +602,8 @@ pub fn mark_events(s: &Series, items: &[ItemKey], watched: bool) -> Vec<EventBod
                 (s.key.clone(), item.clone(), s.item(item).and_then(crate::library::Item::file_name));
             if watched {
                 EventBody::Watched { series, item, file }
+            } else if s.rewatch.is_some() {
+                EventBody::RewatchReset { series, item, file }
             } else {
                 EventBody::Unwatched { series, item, file }
             }
@@ -632,7 +675,10 @@ pub fn catch_up_to(lib: &Library, f: &crate::franchise::Franchise, pos: usize) -
             continue;
         }
         let mine: Vec<&crate::franchise::Stop> = upto.iter().filter(|stop| stop.series == i).collect();
-        let items: Vec<ItemKey> = if mine.iter().any(|stop| stop.items.is_empty()) {
+        let items: Vec<ItemKey> = if s.rewatch.is_some() {
+            // Seen before; the rewatch goes on where it is.
+            Vec::new()
+        } else if mine.iter().any(|stop| stop.items.is_empty()) {
             whole_series_items(s)
         } else {
             mine.iter().flat_map(|stop| stop.items.iter().cloned()).collect()
@@ -808,7 +854,7 @@ impl Ctx {
             .filter(|q| seen.insert(&q.file))
             .map(|q| {
                 let start = if resume {
-                    lib.get(&q.series).and_then(|s| s.item(&q.item)).and_then(|i| i.state.resume_at())
+                    lib.get(&q.series).and_then(|s| s.item(&q.item)).and_then(|i| i.current().resume_at())
                 } else {
                     None
                 };
@@ -1323,6 +1369,106 @@ mod tests {
         assert!(done.completed.is_empty(), "{done:?}");
         assert_eq!(done.followed, vec![("Nekomonogatari".to_string(), "Nisemonogatari".to_string())]);
         assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.is_empty(), "settled");
+    }
+
+    /// A rewatch: from the first episode, next to a history and status it
+    /// leaves alone, until the last episode ends it and counts it.
+    #[test]
+    fn rewatching_a_finished_series() {
+        let (_dir, ctx) = crate::demo::ctx();
+        let key = "cowboy bebop";
+        let get = || ctx.library().unwrap().get(key).unwrap().clone();
+        let before = get();
+        assert!(ctx.end_rewatch(&before).is_err(), "nothing to end");
+        ctx.start_rewatch(&before).unwrap();
+        assert!(ctx.start_rewatch(&get()).is_err(), "one at a time");
+        let up_next = || ctx.library().unwrap().up_next(false).iter().any(|s| s.key == key);
+        assert!(up_next());
+        ctx.mark(&get(), &parse_episode_list("1-5").unwrap(), true).unwrap();
+        let s = get();
+        assert_eq!(s.rewatch_progress().unwrap(), "↻ 5/26");
+        assert_eq!((s.progress(), s.new_count(), s.status), ("26/26".into(), 21, SeriesStatus::Completed));
+        assert_eq!(s.next_up().unwrap().key, ItemKey::episode(EpNo::new(6)));
+        assert!(s.items.iter().zip(&before.items).all(|(now, then)| now.state == then.state));
+        // Taking back a mark, and catching up, are about the rewatch and not.
+        ctx.mark(&s, &parse_episode_list("5").unwrap(), false).unwrap();
+        assert_eq!((get().rewatch_progress().unwrap(), get().progress()), ("↻ 4/26".into(), "26/26".into()));
+        assert!(catch_up(&ctx.library().unwrap(), key).unwrap().events.is_empty());
+        ctx.mark(&get(), &parse_episode_list("5-25").unwrap(), true).unwrap();
+        assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.is_empty(), "one left");
+        ctx.mark(&get(), &parse_episode_list("26").unwrap(), true).unwrap();
+        let done = ctx.auto_complete(&ctx.library().unwrap()).unwrap().1;
+        assert_eq!((done.rewatched.len(), done.completed.len(), done.followed.len()), (1, 0, 0));
+        let s = get();
+        assert_eq!((s.rewatched, s.rewatch, s.status), (1, None, SeriesStatus::Completed));
+        assert!(!up_next());
+        assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.is_empty(), "once");
+    }
+
+    /// Only a series finished, seen and on disk in full can be rewatched.
+    #[test]
+    fn rewatches_need_the_whole_series() {
+        let (_dir, mut ctx) = crate::demo::ctx();
+        let why = |ctx: &Ctx, key: &str| ctx.library().unwrap().get(key).unwrap().rewatch_refusal();
+        assert_eq!(why(&ctx, "yuru camp").unwrap(), "can't rewatch Yuru Camp: you haven't seen all of it yet");
+        assert_eq!(
+            why(&ctx, "sousou no frieren").unwrap(),
+            "can't rewatch Sousou no Frieren: it isn't known to have finished airing"
+        );
+        assert_eq!(why(&ctx, "cowboy bebop"), None);
+        let lib = ctx.library().unwrap();
+        let file = lib.get("cowboy bebop").unwrap().items[3].best_file().unwrap().path.clone();
+        std::fs::remove_file(file).unwrap();
+        ctx.scan(None, &|_, _| {}).unwrap();
+        assert_eq!(why(&ctx, "cowboy bebop").unwrap(), "can't rewatch Cowboy Bebop: 1 of 26 episodes aren't on disk");
+        assert!(ctx.start_rewatch(ctx.library().unwrap().get("cowboy bebop").unwrap()).is_err());
+    }
+
+    /// An episode first seen in a rewatch counts as watched right away, one
+    /// skipped is offered again after the rest, and neither catching up nor
+    /// pausing loses the place; dropping the series ends the rewatch.
+    #[test]
+    fn a_rewatch_keeps_its_place() {
+        let (_dir, ctx) = crate::demo::ctx();
+        let key = "yuru camp";
+        let get = || ctx.library().unwrap().get(key).unwrap().clone();
+        // Completed by hand, never marked: seen elsewhere.
+        ctx.set_status(&ctx.library().unwrap(), key, SeriesStatus::Completed, None).unwrap();
+        ctx.start_rewatch(&get()).unwrap();
+        ctx.mark(&get(), &parse_episode_list("1-3").unwrap(), true).unwrap();
+        let progress = || (get().rewatch_progress().unwrap(), get().progress());
+        let here = progress();
+        assert_eq!(here.0, "↻ 3/12");
+        assert!(here.1.ends_with("/12") && !here.1.starts_with("0/"), "{here:?}");
+        ctx.catch_up(catch_up(&ctx.library().unwrap(), key).unwrap()).unwrap();
+        assert_eq!(progress(), here);
+        let up_next = |paused| ctx.library().unwrap().up_next(paused).iter().any(|s| s.key == key);
+        ctx.set_status(&ctx.library().unwrap(), key, SeriesStatus::Paused, None).unwrap();
+        assert_eq!((up_next(false), up_next(true), progress()), (false, true, here));
+        ctx.set_status(&ctx.library().unwrap(), key, SeriesStatus::Completed, None).unwrap();
+        ctx.mark(&get(), &parse_episode_list("5-12").unwrap(), true).unwrap();
+        assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.is_empty(), "04 was skipped");
+        assert_eq!(up_next_items(&ctx, key), ["04"]);
+        ctx.set_status(&ctx.library().unwrap(), key, SeriesStatus::Dropped, None).unwrap();
+        assert_eq!((get().rewatch, get().rewatched, up_next(true)), (None, 0, false));
+    }
+
+    /// OVAs are offered after the episodes of a rewatch too; it can be ended
+    /// without them, and still counts.
+    #[test]
+    fn a_rewatch_can_end_without_the_specials() {
+        let (_dir, mut ctx) = crate::demo::ctx();
+        add_downloads(&mut ctx, &["[G] Yuru Camp OVA - 01.mkv"]);
+        let get = || ctx.library().unwrap().get("yuru camp").unwrap().clone();
+        ctx.mark(&get(), &parse_episode_list("1-12").unwrap(), true).unwrap();
+        ctx.start_rewatch(&get()).unwrap();
+        ctx.mark(&get(), &parse_episode_list("1-12").unwrap(), true).unwrap();
+        assert!(ctx.auto_complete(&ctx.library().unwrap()).unwrap().1.rewatched.is_empty());
+        assert_eq!(up_next_items(&ctx, "yuru camp"), ["ova 01"]);
+        ctx.end_rewatch(&get()).unwrap();
+        let s = get();
+        assert_eq!((s.rewatched, s.rewatch), (1, None));
+        assert!(!s.is_all_watched(), "the OVA is still unwatched");
     }
 
     /// Link `key` to an entry of `format` that finished airing.

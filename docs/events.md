@@ -43,6 +43,9 @@ name `dev`, and an event kind `e`:
 | `meta` | `series`, `anilist?`, `episodes?` | Link to an AniList id and/or set the episode total (whichever is present). A status set on a franchise entry that is only on AniList (nothing on disk, no history) is recorded after one of these, linking its key to the anime, so it is a series from then on. |
 | `unlink` | `series` | Remove the AniList link and stop matching the series automatically. |
 | `numbering` | `series`, `first`, `anilist?` | The linked AniList entry's episode 1 is the series' episode `first`: the episodes before it belong to the entries before it (`N` in the episode list; Steel Ball Run's 01 is its one-episode "1st STAGE", so the linked "2nd & 3rd STAGE" starts at 02). `first: 1` says it starts the series. `anilist` is the entry it was set for: it applies only while the series is linked to that one (relinked or rematched to another, it doesn't). Only how the episodes are split among AniList entries changes; their numbers and watch state don't. |
+| `rewatch` | `series` | Watch the series again from the start. Until it ends, `watched` and `progress` events count for the rewatch and the watch state from before stays as it is. A `rewatch` while one is in progress (started on two devices) joins it. |
+| `rewatch_reset` | `series`, `item`, `file?` | Reset an item in the rewatch only. An `unwatched` event resets both. |
+| `rewatch_end` | `series`, `started`, `finished` | The rewatch whose `rewatch` event has `ts` = `started` (or that one joined) is over; ignored for any other. `finished: true`: seen to the end, so it counts. What was watched in it then joins the series' own watch state. |
 
 Unknown kinds are ignored, so older versions can read logs written by newer ones.
 The same goes for an item whose `kind` is not one of the four below

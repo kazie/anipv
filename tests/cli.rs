@@ -808,3 +808,23 @@ fn export_into_a_closed_pipe_succeeds() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{stderr}", stderr = String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn rewatch_from_the_command_line() {
+    let d = demo();
+    anipv(d.path()).args(["rewatch", "cowboy bebop"]).assert().success().stdout(predicate::str::contains("rewatching"));
+    anipv(d.path()).args(["mark", "cowboy bebop", "1-3"]).assert().success();
+    let next = predicate::str::is_match(r"Cowboy Bebop\s+04\s+23\s+↻ 3/26").unwrap();
+    anipv(d.path()).args(["next"]).assert().success().stdout(next);
+    anipv(d.path())
+        .args(["mark", "cowboy bebop", "4-26"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✓ rewatched Cowboy Bebop"));
+    anipv(d.path()).args(["show", "cowboy bebop"]).assert().success().stdout(predicate::str::contains("seen: 2×"));
+    anipv(d.path())
+        .args(["rewatch", "cowboy bebop", "--stop"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("isn't being rewatched"));
+}

@@ -1595,3 +1595,38 @@ fn detail_shows_anilist_titles_studio_season_and_hashtag() {
     assert!(s.contains("ⓐ Frieren: Beyond Journey's End · 葬 送 の フ リ ー レ ン"), "{s}");
     assert!(s.contains("TV Fall 2023 · MADHOUSE · #フ リ ー レ ン"), "{s}");
 }
+
+/// `A` starts a rewatch after asking, shows it in Up next and Detail, and
+/// asks again before stopping it.
+#[test]
+fn rewatch_flow() {
+    let (_d, mut app) = app();
+    app.press("3/cowboy\n");
+    app.press("A");
+    let s = render(&mut app);
+    assert!(s.contains("Watch it again from the start?"), "{s}");
+    app.press("n");
+    assert_eq!(app.lib.get("cowboy bebop").unwrap().rewatch, None);
+    app.press("Ay");
+    app.press("1");
+    let s = render(&mut app);
+    let line = s.lines().find(|l| l.contains("Cowboy Bebop")).unwrap();
+    assert!(line.contains("01") && line.contains("↻ 0/26"), "{line}");
+    let row = app.upnext_rows_in(0..usize::MAX).iter().position(|s| s.key == "cowboy bebop").unwrap();
+    app.upnext_state.select(Some(row));
+    app.press("ww\n");
+    let s = render(&mut app);
+    assert!(s.contains("26/26 ✓ · ↻ rewatch 2/26"), "{s}");
+    assert!(s.contains("│ ↻ 02 ") && s.contains("│▌✓ 03 "), "{s}");
+    app.press("A");
+    assert!(render(&mut app).contains("Stop the rewatch?"));
+    app.press("y");
+    let s = render(&mut app);
+    assert!(!s.contains("rewatch 2/26") && s.contains("│ ✓ 02 "), "{s}");
+    // One not seen in full can't be rewatched: it says why.
+    app.press("1");
+    app.upnext_state.select(Some(0));
+    app.press("A");
+    let s = render(&mut app);
+    assert!(s.contains("can't rewatch Dandadan S2: "), "{s}");
+}
