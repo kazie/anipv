@@ -13,6 +13,8 @@ change too: it may be migrated or compacted (see
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 
 - Rewatches: `A` in the TUI, or `anipv rewatch <series>`, starts a finished
