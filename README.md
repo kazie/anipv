@@ -332,10 +332,11 @@ direnv, and asks you to leave a `nix develop` shell first.
 - The SVG screenshots are drawn with a fixed clock, so `just screenshots`
   changes them only when the screens change. The GIF is recorded in real time
   and never comes out byte-identical; `just record` also writes
-  `assets/tapes/all.txt`, the screen as text after each step of the tape. If
-  `git diff assets/tapes/all.txt` shows nothing, the demo didn't change (only
-  timing or colors can differ) and `git restore assets/img/demo.gif` drops the
-  new GIF.
+  `assets/tapes/all.txt`, the screen as text after each step of the tape. If that
+  shows the same demo (apart from the player's clock and progress bar), it puts
+  the committed recording back. A change in colors alone doesn't show in the
+  text; to keep that GIF, run `just demo-home` and then
+  `PATH="$PWD/target/debug:$PATH" vhs assets/tapes/all.tape`.
 - CI runs fmt, clippy, tests on stable and MSRV, docs and `cargo-deny`, and
   checks the Nix flake. Dependabot keeps crates, actions and `flake.lock`
   current.
