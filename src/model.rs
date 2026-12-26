@@ -177,6 +177,12 @@ impl ItemKey {
         Self { kind: ItemKind::Episode, ep: Some(n), label: String::new() }
     }
 
+    /// [`ItemKey::describe`] for a narrow column: a movie is just `movie`,
+    /// as its label may be a whole title.
+    pub fn describe_short(&self) -> String {
+        if self.kind == ItemKind::Movie && self.ep.is_none() { "movie".into() } else { self.describe() }
+    }
+
     /// Short human description, e.g. `07`, `OVA 2`, `20 · fanart corner`.
     pub fn describe(&self) -> String {
         let ep = self.ep.map(|e| format!("{e:0>2}"));

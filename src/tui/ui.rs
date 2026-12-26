@@ -264,7 +264,7 @@ fn draw_upnext(f: &mut Frame, app: &mut App, area: Rect) {
             let new = s.new_episodes();
             let next = new.first().copied();
             let queued = new.iter().filter(|i| queued_set.contains(&(s.key.as_str(), &i.key))).count();
-            let next_txt = next.map_or_else(|| "—".into(), |i| i.key.describe());
+            let next_txt = next.map_or_else(|| "—".into(), |i| i.key.describe_short());
             let started = next.and_then(|i| i.state.percent()).map_or_default(|p| format!(" ◐{p}"));
             let title_style =
                 if s.status == SeriesStatus::Paused { Style::new().fg(Color::Yellow) } else { Style::new() };

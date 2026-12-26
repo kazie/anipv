@@ -15,7 +15,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use crate::app::{Ctx, Session, find_series, parse_episode_list, queue_new};
 use crate::config::{Config, Paths, RootKind};
 use crate::events::{EventBody, Recorded, now};
-use crate::fmt::{ago, ago_opt, bold, cyan, dim, green, magenta, pad, red, yellow};
+use crate::fmt::{ago, ago_opt, bold, cyan, dim, green, magenta, pad, red, trunc, yellow};
 use crate::library::Library;
 use crate::model::{ItemKind, SeriesStatus, WatchState};
 
@@ -440,7 +440,14 @@ fn writing_unless<W: Write>(
 
 fn mark(ctx: &Ctx, s: &mut Session, query: &str, episodes: &str, unwatched: bool, out: &mut impl Write) -> Result<()> {
     let series = find_series(&s.lib, query)?;
-    let items = parse_episode_list(episodes)?;
+    let mut items = parse_episode_list(episodes)?;
+    // A movie has no episodes: its `1` is the movie.
+    if series.counted_kind() == ItemKind::Movie
+        && let [only] = &series.counted_items().collect::<Vec<_>>()[..]
+        && items == parse_episode_list("1")?
+    {
+        items = vec![only.key.clone()];
+    }
     let recorded = ctx.mark(series, &items, !unwatched)?;
     let changed = recorded.events.len();
     let state = if unwatched { "unwatched" } else { "watched" };
@@ -821,7 +828,7 @@ fn next(ctx: &Ctx, paused: bool, out: &mut impl Write) -> Result<()> {
         out,
         "{header}",
         header = bold(&format!(
-            "{s:<40} {n:>6} {new:>4} {w:>9} {a:>8}  {air}",
+            "{s:<40} {n:>10} {new:>4} {w:>9} {a:>8}  {air}",
             s = "SERIES",
             n = "NEXT",
             new = "NEW",
@@ -831,13 +838,13 @@ fn next(ctx: &Ctx, paused: bool, out: &mut impl Write) -> Result<()> {
         ))
     )?;
     for s in list {
-        let next = s.next_up().map_or_else(|| "—".into(), |i| i.key.describe());
+        let next = s.next_up().map_or_else(|| "—".into(), |i| trunc(&i.key.describe_short(), 10));
         let new = s.new_count();
         let active = ago_opt(s.last_activity(), now);
         let title = if s.status == SeriesStatus::Paused { yellow(&pad(&s.title, 40)) } else { pad(&s.title, 40) };
         writeln!(
             out,
-            "{title} {next:>6} {new:>4} {progress:>9} {active:>8}  {airing}",
+            "{title} {next:>10} {new:>4} {progress:>9} {active:>8}  {airing}",
             new = if new > 0 { green(&format!("{new:>4}")) } else { dim(&format!("{new:>4}")) },
             progress = s.progress(),
             airing = dim(&s.airing_text(now))

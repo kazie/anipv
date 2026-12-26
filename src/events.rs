@@ -102,6 +102,11 @@ impl EventBody {
         Self::SeriesStatus { series: series.into(), status, note: None, auto: false, keep: false, via: Some(via) }
     }
 
+    /// A status change anipv makes on its own.
+    pub fn status_auto(series: impl Into<String>, status: SeriesStatus, note: Option<String>) -> Self {
+        Self::SeriesStatus { series: series.into(), status, note, auto: true, keep: false, via: None }
+    }
+
     /// `watched` for an item, without a file name.
     pub fn watched(series: impl Into<String>, item: ItemKey) -> Self {
         Self::Watched { series: series.into(), item, file: None }
@@ -755,6 +760,17 @@ pub struct SeriesState {
     pub numbering: Option<(u32, Option<u64>)>,
 }
 
+impl SeriesState {
+    /// Whether `status`, set by anipv itself, applies over the current one:
+    /// never over one the user chose, except completing what they follow
+    /// (unless kept). Another device may have recorded it before the user's
+    /// choice was synced to it.
+    fn yields_to_auto(&self, status: SeriesStatus) -> bool {
+        let completes = status == SeriesStatus::Completed && self.status == SeriesStatus::Following && !self.kept;
+        self.status_by != SetBy::User || completes
+    }
+}
+
 /// How the user set a status, when not by hand: the status event's `via`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -937,10 +953,13 @@ impl State {
                 }
                 EventBody::SeriesStatus { status, note, auto, keep, via, .. } => {
                     let s = state.series.entry(key).or_default();
-                    s.status = *status;
-                    s.note.clone_from(note);
                     s.auto_completed |= *auto && *status == SeriesStatus::Completed;
                     s.auto_followed |= *auto && *status == SeriesStatus::Following;
+                    if *auto && !s.yields_to_auto(*status) {
+                        continue;
+                    }
+                    s.status = *status;
+                    s.note.clone_from(note);
                     s.kept = *keep;
                     s.status_by = if *auto { SetBy::Anipv } else { SetBy::User };
                     s.status_via = *via;
@@ -1571,6 +1590,43 @@ mod tests {
         assert_eq!((cache.events().len(), cache.unreadable().len()), (2, 0));
     }
 
+    /// What anipv sets on its own never replaces a status the user chose,
+    /// even recorded later (by a device that hadn't synced it yet).
+    #[test]
+    fn automatic_statuses_yield_to_the_users() {
+        use SeriesStatus::{Completed, Dropped, Following, Paused, Skipped, Untracked};
+        let user = |status| EventBody::status("s", status, None);
+        let kept = || EventBody::SeriesStatus {
+            series: "s".into(),
+            status: Following,
+            note: None,
+            auto: false,
+            keep: true,
+            via: None,
+        };
+        let auto = |status| EventBody::status_auto("s", status, Some("auto".into()));
+        let replay = |bodies: Vec<EventBody>| {
+            let events: Vec<Event> = (1..).zip(bodies).map(|(ts, b)| ev(ts, "a", b)).collect();
+            State::replay(&events).series.remove("s").unwrap()
+        };
+        for chosen in [Skipped, Dropped, Paused, Completed, Untracked] {
+            for status in [Following, Completed] {
+                let s = replay(vec![user(chosen), auto(status)]);
+                assert_eq!((s.status, s.status_by, s.note), (chosen, SetBy::User, None), "{chosen} then {status}");
+            }
+        }
+        assert_eq!(replay(vec![kept(), auto(Completed)]).status, Following, "kept for a rewatch");
+        // Where anipv decides, it still does.
+        assert_eq!(replay(vec![auto(Following)]).status, Following);
+        assert_eq!(replay(vec![user(Following), auto(Completed)]).status, Completed);
+        let s = replay(vec![auto(Following), auto(Completed)]);
+        assert_eq!((s.status, s.status_by), (Completed, SetBy::Anipv));
+        // An entry it followed, merged into one it completed: followed.
+        assert_eq!(replay(vec![auto(Completed), auto(Following)]).status, Following);
+        // One that didn't apply still counts as done once.
+        assert!(replay(vec![user(Skipped), auto(Following)]).auto_followed);
+    }
+
     /// The log folder vanishing (an unmounted share) is an error on refresh,
     /// not an empty history.
     #[test]
@@ -1611,6 +1667,8 @@ mod tests {
             }),
             (series.clone(), prop::sample::select(SeriesStatus::ALL.to_vec()))
                 .prop_map(|(s, st)| EventBody::status(s, st, None)),
+            (series.clone(), prop::sample::select(vec![SeriesStatus::Following, SeriesStatus::Completed]))
+                .prop_map(|(s, st)| EventBody::status_auto(s, st, None)),
             (series.clone(), series).prop_map(|(a, b)| EventBody::Alias { from: a.into(), to: b.into() }),
         ]
     }
