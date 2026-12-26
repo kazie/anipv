@@ -38,8 +38,10 @@ history. anipv replaces that:
   openings/endings, previews, multi-episode files. Parsed and grouped, with a
   test corpus covering each naming convention.
 - **Statuses**: following, paused ("dropped too early, might resume"), dropped
-  (with a note), completed, skipped. A status you set on a series you've already
-  finished stays, so you can follow it again for a rewatch.
+  (with a note), completed, skipped.
+- **Rewatches**: `A` on a series you've finished puts it back in Up next from
+  episode 1 and counts how far you are (`↻ 5/26`). Your history and its status
+  stay as they are, and it ends after the last episode.
 - **Franchises**: seasons, sequels and the numbered entries of a franchise
   folder (`Monogatari Series/01 - Bakemonogatari`, `02 - …`) are grouped and
   ordered for watching, from folder numbers, season markers and AniList's
@@ -179,6 +181,7 @@ anipv play frieren --print            # just print the mpv command
 anipv mark "grand blue" 1-12          # mark watched
 anipv status "k-on" dropped --note "not for me"
 anipv merge "even the student council" "seitokai ni mo ana"
+anipv rewatch "cowboy bebop"          # again from episode 1 (--stop ends it)
 anipv catch-up owarimonogatari        # seen it and all before it: follow the next entry
 anipv split "carole & tuesday" "Mini Series"   # another anime kept in a show's folder
 anipv show frieren

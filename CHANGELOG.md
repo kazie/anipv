@@ -13,6 +13,15 @@ change too: it may be migrated or compacted (see
 
 ## [Unreleased]
 
+### Added
+
+- Rewatches: `A` in the TUI, or `anipv rewatch <series>`, starts a finished
+  series again from the first episode. It is in Up next with its own progress
+  (`↻ 5/26`) while your history and its status stay as they are, and ends after
+  the last episode; `A` again (or `--stop`) ends it early. The whole series has
+  to be on disk. `anipv show` and the series' header say how many times you've
+  seen it (`seen 2×`). Older versions reading the same log ignore rewatches.
+
 ### Changed
 
 - A followed series with unwatched OVAs or movies on disk stays in Up next

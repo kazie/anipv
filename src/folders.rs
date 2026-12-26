@@ -160,7 +160,7 @@ pub struct Folders {
 /// How far a file is watched: every item, some (or one started), none.
 pub fn file_state(lib: &Library, f: &IndexedFile) -> (bool, bool) {
     let Some(s) = lib.get(&f.series) else { return (false, false) };
-    state_of(&f.items, |k| s.item(k).map(|i| i.state))
+    state_of(&f.items, |k| s.item(k).map(crate::library::Item::current))
 }
 
 /// [`file_state`] of a file giving `items`, whose states `state` looks up.
